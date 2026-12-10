@@ -45,6 +45,8 @@ type A2AClient struct {
 	binding         clientBinding
 	tenant          string
 
+	callCompletionCallback func(context.Context, CallCompletion)
+
 	maxBufSize     int
 	initialBufSize int
 	channelSize    int
@@ -99,12 +101,20 @@ func (c *A2AClient) SendMessage(
 	ctx context.Context,
 	params protocol.SendMessageParams,
 	opts ...RequestOption,
-) (*protocol.SendMessageResponse, error) {
+) (response *protocol.SendMessageResponse, err error) {
+	call := c.startCall(protocol.MethodMessageSend)
+	if call != nil {
+		defer func() {
+			if response != nil || err != nil {
+				call.finishUnary(ctx, response, err)
+			}
+		}()
+	}
 	if err := c.applySelectedTenant(&params.Tenant); err != nil {
 		return nil, fmt.Errorf("a2aClient.SendMessage: %w", err)
 	}
 	result := &protocol.SendMessageResponse{}
-	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodMessageSend, params, result, opts...); err != nil {
+	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodMessageSend, params, result, call, opts...); err != nil {
 		return nil, fmt.Errorf("a2aClient.SendMessage: %w", err)
 	}
 	return result, nil
@@ -116,7 +126,7 @@ func (c *A2AClient) GetTasks(ctx context.Context, params protocol.TaskQueryParam
 		return nil, fmt.Errorf("a2aClient.GetTasks: %w", err)
 	}
 	result := &protocol.Task{}
-	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksGet, params, result, opts...); err != nil {
+	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksGet, params, result, nil, opts...); err != nil {
 		return nil, fmt.Errorf("a2aClient.GetTasks: %w", err)
 	}
 	return result, nil
@@ -133,7 +143,7 @@ func (c *A2AClient) ListTasks(
 		return nil, fmt.Errorf("a2aClient.ListTasks: %w", err)
 	}
 	result := &protocol.ListTasksResult{}
-	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksList, params, result, opts...); err != nil {
+	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksList, params, result, nil, opts...); err != nil {
 		return nil, fmt.Errorf("a2aClient.ListTasks: %w", err)
 	}
 	return result, nil
@@ -150,7 +160,7 @@ func (c *A2AClient) CancelTasks(
 		return nil, fmt.Errorf("a2aClient.CancelTasks: %w", err)
 	}
 	result := &protocol.Task{}
-	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksCancel, params, result, opts...); err != nil {
+	if err := c.binding.request(ctx, c, params.RPCID, protocol.MethodTasksCancel, params, result, nil, opts...); err != nil {
 		return nil, fmt.Errorf("a2aClient.CancelTasks: %w", err)
 	}
 	return result, nil
@@ -167,14 +177,14 @@ func (c *A2AClient) ResubscribeTask(
 	if err := c.applySelectedTenant(&params.Tenant); err != nil {
 		return nil, fmt.Errorf("a2aClient.ResubscribeTask: %w", err)
 	}
-	resp, err := c.binding.stream(ctx, c, params.RPCID, protocol.MethodTasksResubscribe, params, opts...)
+	resp, err := c.binding.stream(ctx, c, params.RPCID, protocol.MethodTasksResubscribe, params, nil, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.ResubscribeTask: failed to build stream request: %w", err)
 	}
 	// Create the channel to send events back to the caller.
 	eventsChan := make(chan protocol.StreamResponse, c.channelSize) // Buffered channel.
 	// Start a goroutine to read from the SSE stream.
-	go c.processSSEStream(ctx, resp, params.ID, eventsChan)
+	go c.processSSEStream(ctx, resp, params.ID, eventsChan, nil)
 	return eventsChan, nil
 }
 
@@ -185,21 +195,35 @@ func (c *A2AClient) StreamMessage(
 	ctx context.Context,
 	params protocol.SendMessageParams,
 	opts ...RequestOption,
-) (<-chan protocol.StreamResponse, error) {
+) (_ <-chan protocol.StreamResponse, err error) {
+	call := c.startCall(protocol.MethodMessageStream)
+	if call != nil {
+		defer func() {
+			if err != nil {
+				call.finish(ctx, err)
+			}
+		}()
+	}
 	if err := c.applySelectedTenant(&params.Tenant); err != nil {
 		return nil, fmt.Errorf("a2aClient.StreamMessage: %w", err)
 	}
-	resp, err := c.binding.stream(ctx, c, params.RPCID, protocol.MethodMessageStream, params, opts...)
+	resp, err := c.binding.stream(ctx, c, params.RPCID, protocol.MethodMessageStream, params, call, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.StreamMessage: failed to build stream request: %w", err)
 	}
 	eventsChan := make(chan protocol.StreamResponse, c.channelSize) // Buffered channel.
 	// Start a goroutine to read from the SSE stream.
-	go c.processSSEStream(ctx, resp, params.RPCID, eventsChan)
+	go c.processSSEStream(ctx, resp, params.RPCID, eventsChan, call)
 	return eventsChan, nil
 }
 
-func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string, paramsBytes []byte, opts ...RequestOption) (*http.Response, error) {
+func (c *A2AClient) sendA2AStreamRequest(
+	ctx context.Context,
+	id, method string,
+	paramsBytes []byte,
+	call *callObservation,
+	opts ...RequestOption,
+) (*http.Response, error) {
 	// Apply request options
 	cfg := &requestConfig{}
 	for _, opt := range opts {
@@ -232,7 +256,7 @@ func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string,
 	}
 	log.Debugf("A2A Client Stream Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
 
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: http request failed: %w", err)
 	}
@@ -243,8 +267,10 @@ func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string,
 	// For SSE, a successful setup should result in 200 OK.
 	if resp.StatusCode != http.StatusOK {
 		// Read body for error details if possible.
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		call.addError(readErr)
+		call.observeJSONRPCError(bodyBytes)
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: unexpected http status %d establishing stream: %s",
 			resp.StatusCode, string(bodyBytes),
@@ -270,10 +296,15 @@ func (c *A2AClient) processSSEStream(
 	resp *http.Response,
 	reqID string,
 	eventsChan chan<- protocol.StreamResponse,
+	call *callObservation,
 ) {
 	// Ensure resources are cleaned up when the goroutine exits.
 	defer resp.Body.Close()
 	defer close(eventsChan)
+	var streamErr error
+	if call != nil {
+		defer func() { call.finishStream(ctx, streamErr) }()
+	}
 
 	reader := sse.NewEventReader(resp.Body, sse.WithBuffer(make([]byte, c.initialBufSize), c.maxBufSize))
 	log.Debugf("SSE Processor started for request %s", reqID)
@@ -282,18 +313,20 @@ func (c *A2AClient) processSSEStream(
 		case <-ctx.Done():
 			// Context canceled (e.g., timeout or manual cancellation by caller).
 			log.Debugf("SSE context canceled for request %s: %v", reqID, ctx.Err())
+			streamErr = ctx.Err()
 			return
 		default:
 			// Read the next event from the stream.
 			eventBytes, eventType, err := reader.ReadEvent()
 			if err != nil {
-				if err == io.EOF {
-					log.Debugf("SSE stream ended cleanly (EOF) for request %s", reqID)
-				} else if errors.Is(err, context.Canceled) ||
-					strings.Contains(err.Error(), "connection reset by peer") {
+				streamErr = call.streamReadError(ctx, err, len(eventBytes) != 0)
+				switch {
+				case err == io.EOF:
+					log.Debugf("SSE stream ended (EOF) for request %s", reqID)
+				case errors.Is(err, context.Canceled), strings.Contains(err.Error(), "connection reset by peer"):
 					// Client disconnected normally
 					log.Debugf("Client disconnected from SSE stream for request %s", reqID)
-				} else {
+				default:
 					// Log unexpected errors (like network issues or parsing problems)
 					log.Errorf("Error reading SSE stream for request %s: %v", reqID, err)
 				}
@@ -305,6 +338,7 @@ func (c *A2AClient) processSSEStream(
 			}
 			// Handle close event immediately before any other processing.
 			if eventType == protocol.EventClose {
+				streamErr = ctx.Err()
 				log.Debugf(
 					"Received explicit '%s' event from server for request %s. Data: %s",
 					protocol.EventClose, reqID, string(eventBytes),
@@ -314,6 +348,7 @@ func (c *A2AClient) processSSEStream(
 
 			eventBytes, err = c.binding.decodeSSEData(eventBytes)
 			if err != nil {
+				call.skipStreamEvent(err)
 				log.Errorf("Error decoding SSE event for request %s: %v", reqID, err)
 				continue
 			}
@@ -321,10 +356,12 @@ func (c *A2AClient) processSSEStream(
 			// Deserialize the event data based on the event type from SSE.
 			event, err := unmarshalSSEEvent(eventBytes, eventType)
 			if err != nil {
+				call.skipStreamEvent(err)
 				log.Errorf("Error unmarshaling event for request:%s data:%s, error:%v", reqID, string(eventBytes), err)
 				continue
 			}
 
+			call.observeStreamEvent(ctx, event)
 			log.Debugf("Received event for task %s: %v", reqID, event)
 
 			// Send the deserialized event to the caller's channel.
@@ -334,6 +371,7 @@ func (c *A2AClient) processSSEStream(
 			case eventsChan <- event:
 				// Event sent successfully.
 			case <-ctx.Done():
+				streamErr = ctx.Err()
 				log.Debugf(
 					"SSE context canceled while sending event for task %s: %v",
 					reqID, ctx.Err(),
@@ -358,7 +396,7 @@ func (c *A2AClient) doRequestAndDecodeTask(
 	opts ...RequestOption,
 ) (*protocol.Task, error) {
 	// Perform the HTTP request and basic JSON unmarshaling into fullResponse.
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, err // Error is already contextualized by doRequest.
 	}
@@ -387,7 +425,7 @@ func (c *A2AClient) doRequestAndDecodeMessage(
 	request *jsonrpc.Request,
 	opts ...RequestOption,
 ) (*protocol.SendMessageResponse, error) {
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +449,12 @@ func (c *A2AClient) doRequestAndDecodeMessage(
 // checking the HTTP status, and decoding the base JSON response structure.
 // It does NOT specifically handle the 'result' or 'error' fields, leaving that
 // to the caller or doRequestAndDecodeResult.
-func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opts ...RequestOption) (*jsonrpc.RawResponse, error) {
+func (c *A2AClient) doRequest(
+	ctx context.Context,
+	request *jsonrpc.Request,
+	call *callObservation,
+	opts ...RequestOption,
+) (*jsonrpc.RawResponse, error) {
 	// Apply request options
 	cfg := &requestConfig{}
 	for _, opt := range opts {
@@ -446,7 +489,7 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 		req.Header.Set(key, value)
 	}
 	log.Debugf("A2A Client Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.doRequest: http request failed: %w", err)
 	}
@@ -458,6 +501,7 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 	// Read the body first for potential error reporting.
 	respBodyBytes, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
+		call.addError(readErr)
 		log.Warnf(
 			"Warning: a2aClient.doRequest: failed to read response body (status %d): %v",
 			resp.StatusCode, readErr,
@@ -467,6 +511,7 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 	log.Debugf("A2A Client Response <- Status: %d, ID: %v", resp.StatusCode, request.ID)
 	// Check for non-success HTTP status codes. This is separate from JSON-RPC errors.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		call.observeJSONRPCError(respBodyBytes)
 		return nil, fmt.Errorf(
 			"a2aClient.doRequest: unexpected http status %d: %s",
 			resp.StatusCode, string(respBodyBytes),
@@ -496,7 +541,7 @@ func (c *A2AClient) SetPushNotification(
 	}
 	result := &protocol.TaskPushNotificationConfig{}
 	if err := c.binding.request(
-		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigSet, params, result, opts...,
+		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigSet, params, result, nil, opts...,
 	); err != nil {
 		return nil, fmt.Errorf("a2aClient.SetPushNotification: %w", err)
 	}
@@ -514,7 +559,7 @@ func (c *A2AClient) GetPushNotification(
 	}
 	result := &protocol.TaskPushNotificationConfig{}
 	if err := c.binding.request(
-		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigGet, params, result, opts...,
+		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigGet, params, result, nil, opts...,
 	); err != nil {
 		return nil, fmt.Errorf("a2aClient.GetPushNotification: %w", err)
 	}
@@ -533,7 +578,7 @@ func (c *A2AClient) ListPushNotifications(
 	}
 	result := &protocol.ListTaskPushNotificationConfigsResult{}
 	if err := c.binding.request(
-		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigList, params, result, opts...,
+		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigList, params, result, nil, opts...,
 	); err != nil {
 		return nil, fmt.Errorf("a2aClient.ListPushNotifications: %w", err)
 	}
@@ -551,7 +596,7 @@ func (c *A2AClient) DeletePushNotification(
 		return fmt.Errorf("a2aClient.DeletePushNotification: %w", err)
 	}
 	if err := c.binding.request(
-		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigDelete, params, nil, opts...,
+		ctx, c, params.RPCID, protocol.MethodTasksPushNotificationConfigDelete, params, nil, nil, opts...,
 	); err != nil {
 		return fmt.Errorf("a2aClient.DeletePushNotification: %w", err)
 	}
@@ -731,7 +776,7 @@ func (c *A2AClient) getAgentCardFromURL(
 func (c *A2AClient) GetAuthenticatedExtendedCard(ctx context.Context, opts ...RequestOption) (*server.AgentCard, error) {
 	result := &server.AgentCard{}
 	if err := c.binding.request(
-		ctx, c, "", protocol.MethodAgentAuthenticatedExtendedCard, extendedCardParams{Tenant: c.tenant}, result, opts...,
+		ctx, c, "", protocol.MethodAgentAuthenticatedExtendedCard, extendedCardParams{Tenant: c.tenant}, result, nil, opts...,
 	); err != nil {
 		return nil, fmt.Errorf("a2aClient.GetExtendedCard: %w", err)
 	}
@@ -744,25 +789,18 @@ type httpRequestHandler struct {
 
 // Handle is the HTTP request handler for a2a client.
 func (h *httpRequestHandler) Handle(
-	ctx context.Context,
+	_ context.Context,
 	client *http.Client,
 	req *http.Request,
 ) (*http.Response, error) {
-	var err error
-	var resp *http.Response
-	defer func() {
-		if err != nil && resp != nil {
-			resp.Body.Close()
-		}
-	}()
-
 	if client == nil {
 		return nil, fmt.Errorf("a2aClient.httpRequestHandler: http client is nil")
 	}
 
-	resp, err = client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("a2aClient.httpRequestHandler: http request failed: %w", err)
+		// A rejected redirect can return a response with an already closed body.
+		return resp, fmt.Errorf("a2aClient.httpRequestHandler: http request failed: %w", err)
 	}
 
 	return resp, nil
