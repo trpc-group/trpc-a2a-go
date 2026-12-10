@@ -98,6 +98,28 @@ events, _ := c.ResubscribeTask(ctx, protocol.TaskIDParams{ID: taskID})
 The three send modes are demonstrated together by the
 [examples/simple client](https://github.com/trpc-group/trpc-a2a-go/tree/v2/examples/simple).
 
+## Observing send completion
+
+Configure `client.WithCallCompletionCallback(recordCompletion)` when constructing
+the client, where `recordCompletion` is a `func(context.Context, client.CallCompletion)`.
+It reports once per `SendMessage` or `StreamMessage` call on either binding,
+including failures before a response (`HTTPStatus == 0`). Discovery, task
+queries, and resubscriptions are not counted. It does not export metrics itself.
+
+`CallCompletion` includes the A2A operation name, HTTP status, result kind,
+last Task state, error, local completion time, and elapsed duration. Interpret
+the Task state separately from `Err`: HTTP 200 and `Err == nil` do not make a
+`FAILED` Task or a `SUBMITTED` snapshot a completed Task. Use `errors.Is` for
+context errors and `client.ErrIncompleteStream`, and `errors.As` for
+`*client.JSONRPCError` and `net.Error` (including `Timeout()`).
+
+For a Task stream, completion is recorded when a terminal or interrupted state
+is decoded, before that frame is sent on the channel. A direct Message stream
+must end cleanly. `StreamEventError` retains a skipped frame error separately
+from the final outcome; a later Task round end can supersede it. The callback
+must be safe for concurrent use and return promptly. Drain the stream or cancel
+its context; a full channel can delay the read of a subsequent frame.
+
 ## Task management
 
 ```go

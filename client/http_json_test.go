@@ -372,7 +372,7 @@ func TestHTTPJSONBindingRequestValidation(t *testing.T) {
 			}
 			err = httpJSONBinding{}.request(
 				context.Background(), client, "request-id", protocol.MethodMessageSend,
-				protocol.SendMessageParams{}, result,
+				protocol.SendMessageParams{}, result, nil,
 			)
 			if tt.expectError == "" {
 				require.NoError(t, err)
@@ -454,7 +454,7 @@ func TestHTTPJSONBindingStreamValidation(t *testing.T) {
 			require.NoError(t, err)
 			resp, err := httpJSONBinding{}.stream(
 				context.Background(), client, "request-id", protocol.MethodMessageStream,
-				protocol.SendMessageParams{},
+				protocol.SendMessageParams{}, nil,
 			)
 			if tt.expectError == "" {
 				require.NoError(t, err)

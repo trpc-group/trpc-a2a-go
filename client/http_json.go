@@ -38,6 +38,7 @@ func (httpJSONBinding) request(
 	operation string,
 	params any,
 	result any,
+	call *callObservation,
 	opts ...RequestOption,
 ) error {
 	spec, err := buildHTTPJSONRequest(operation, params)
@@ -48,7 +49,7 @@ func (httpJSONBinding) request(
 	if err != nil {
 		return err
 	}
-	resp, err := client.httpReqHandler.Handle(ctx, client.httpClient, req)
+	resp, err := client.handleRequest(ctx, req, call)
 	if err != nil {
 		return fmt.Errorf("HTTP+JSON request failed: %w", err)
 	}
@@ -81,13 +82,14 @@ func (httpJSONBinding) stream(
 	_ string,
 	operation string,
 	params any,
+	call *callObservation,
 	opts ...RequestOption,
 ) (*http.Response, error) {
 	spec, err := buildHTTPJSONRequest(operation, params)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.sendHTTPJSONStream(ctx, spec, opts...)
+	resp, err := client.sendHTTPJSONStream(ctx, spec, call, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -97,13 +99,14 @@ func (httpJSONBinding) stream(
 	if resp.StatusCode == http.StatusMethodNotAllowed && operation == protocol.MethodTasksResubscribe {
 		resp.Body.Close()
 		spec.method = http.MethodGet
-		if resp, err = client.sendHTTPJSONStream(ctx, spec, opts...); err != nil {
+		if resp, err = client.sendHTTPJSONStream(ctx, spec, call, opts...); err != nil {
 			return nil, err
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		body, readErr := io.ReadAll(resp.Body)
+		call.addError(readErr)
+		_ = resp.Body.Close()
 		return nil, decodeHTTPJSONError(resp.StatusCode, body)
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -123,13 +126,14 @@ func (httpJSONBinding) stream(
 func (c *A2AClient) sendHTTPJSONStream(
 	ctx context.Context,
 	spec httpJSONRequest,
+	call *callObservation,
 	opts ...RequestOption,
 ) (*http.Response, error) {
 	req, err := c.newHTTPJSONRequest(ctx, spec, true, opts...)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP+JSON stream request failed: %w", err)
 	}

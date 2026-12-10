@@ -145,6 +145,20 @@ func WithHTTPReqHandler(handler HTTPReqHandler) Option {
 	}
 }
 
+// WithCallCompletionCallback reports one observation per SendMessage or
+// StreamMessage call. A nil callback disables observation (the default).
+//
+// The callback runs inline in the caller for unary calls and stream setup
+// failures, or in the SSE reader for established streams. A Task round end
+// is reported before the corresponding event is delivered. The callback
+// must be safe for concurrent calls and must not block, wait for stream events,
+// or panic. Discovery, task queries and resubscriptions are not observed.
+func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
+	return func(c *A2AClient) {
+		c.callCompletionCallback = callback
+	}
+}
+
 // RequestOption is a functional option type for configuring individual requests.
 type RequestOption func(*requestConfig)
 

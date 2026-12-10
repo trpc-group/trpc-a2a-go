@@ -25,6 +25,7 @@ type clientBinding interface {
 		method string,
 		params any,
 		result any,
+		call *callObservation,
 		opts ...RequestOption,
 	) error
 	stream(
@@ -33,6 +34,7 @@ type clientBinding interface {
 		id string,
 		method string,
 		params any,
+		call *callObservation,
 		opts ...RequestOption,
 	) (*http.Response, error)
 	decodeSSEData(data []byte) ([]byte, error)
@@ -51,6 +53,7 @@ func (jsonRPCBinding) request(
 	method string,
 	params any,
 	result any,
+	call *callObservation,
 	opts ...RequestOption,
 ) error {
 	request := jsonrpc.NewRequest(method, id)
@@ -64,7 +67,7 @@ func (jsonRPCBinding) request(
 		}
 		request.Params = paramsBytes
 	}
-	response, err := client.doRequest(ctx, request, opts...)
+	response, err := client.doRequest(ctx, request, call, opts...)
 	if err != nil {
 		return err
 	}
@@ -89,13 +92,14 @@ func (jsonRPCBinding) stream(
 	id string,
 	method string,
 	params any,
+	call *callObservation,
 	opts ...RequestOption,
 ) (*http.Response, error) {
 	paramsBytes, err := json.Marshal(params)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal params: %w", err)
 	}
-	return client.sendA2AStreamRequest(ctx, id, method, paramsBytes, opts...)
+	return client.sendA2AStreamRequest(ctx, id, method, paramsBytes, call, opts...)
 }
 
 func (jsonRPCBinding) decodeSSEData(data []byte) ([]byte, error) {
