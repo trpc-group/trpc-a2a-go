@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"trpc.group/trpc-go/trpc-a2a-go/v2/internal/jsonrpc"
@@ -43,7 +45,7 @@ type JSONRPCError = jsonrpc.Error
 // in a failed, rejected, or canceled state is a valid protocol result.
 type CallCompletion struct {
 	Operation  string // The A2A operation name, independent of the binding.
-	HTTPStatus int    // Actual response status, or zero if no response was received.
+	HTTPStatus int    // Status of the last Send POST, or zero if it received no response.
 	ResultKind CallResultKind
 	TaskState  protocol.TaskState // Last observed Task state, if any.
 	Err        error              // Final request, response, or stream error, if any.
@@ -72,11 +74,48 @@ func (c *A2AClient) startCall(operation string) *callObservation {
 }
 
 func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *callObservation) (*http.Response, error) {
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
-	if call != nil && resp != nil {
+	if call == nil || c.httpClient == nil || req.Method != http.MethodPost {
+		return c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	}
+	transport := c.httpClient.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	observed := &sendPostTransport{next: transport}
+	observed.status.Store(-1)
+	client := *c.httpClient
+	client.Transport = observed
+	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
+	if status := observed.status.Load(); status >= 0 {
+		call.result.HTTPStatus = int(status)
+	} else if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
+		// A custom handler can return its own response without using the supplied client.
 		call.result.HTTPStatus = resp.StatusCode
 	}
 	return resp, err
+}
+
+type sendPostTransport struct {
+	next   http.RoundTripper
+	status atomic.Int32
+}
+
+func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if req.Method == http.MethodPost {
+		var status int
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.status.Store(int32(status))
+	}
+	return resp, err
+}
+
+func (t *sendPostTransport) CloseIdleConnections() {
+	if transport, ok := t.next.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
 }
 
 // addError retains an error that the existing request path does not return.
@@ -98,6 +137,41 @@ func (o *callObservation) observeJSONRPCError(body []byte) {
 	var response jsonrpc.RawResponse
 	if json.Unmarshal(body, &response) == nil && response.JSONRPC == jsonrpc.Version && response.Error != nil {
 		o.addError(response.Error)
+	}
+}
+
+// observeStreamSetupError inspects JSON responses to an SSE request within a
+// bounded size and wait. The caller still returns its Content-Type error.
+func (o *callObservation) observeStreamSetupError(ctx context.Context, resp *http.Response) {
+	if o == nil {
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	const maxBody = 64 * 1024
+	if err != nil || mediaType != protocol.MediaTypeJSON || resp.ContentLength > maxBody {
+		return
+	}
+	type readResult struct {
+		body []byte
+		err  error
+	}
+	result := make(chan readResult, 1)
+	go func() {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+		result <- readResult{body: body, err: err}
+	}()
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case read := <-result:
+		o.addError(read.err)
+		if len(read.body) <= maxBody {
+			o.observeJSONRPCError(read.body)
+		}
+	case <-ctx.Done():
+		o.addError(ctx.Err())
+	case <-timer.C:
+		o.addError(errors.New("timed out reading A2A stream setup error"))
 	}
 }
 

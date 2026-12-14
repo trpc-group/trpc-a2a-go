@@ -278,6 +278,7 @@ func (c *A2AClient) sendA2AStreamRequest(
 	}
 	// Check if the response is actually an event stream.
 	if !strings.Contains(resp.Header.Get("Content-Type"), protocol.MediaTypeEventStream) {
+		call.observeStreamSetupError(ctx, resp)
 		resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: server did not respond with Content-Type 'text/event-stream', got %s",

@@ -267,6 +267,65 @@ func TestCallObserverRedirectRejected(t *testing.T) {
 	assertNoCompletion(t, reports)
 }
 
+func TestCallObserverUsesLastSendPOSTStatus(t *testing.T) {
+	for _, binding := range bindings {
+		for _, streaming := range []bool{false, true} {
+			for _, redirect := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+				t.Run(fmt.Sprintf("%s/stream=%t/redirect=%d", binding, streaming, redirect), func(t *testing.T) {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if strings.HasSuffix(r.URL.Path, "/followed") {
+							wantMethod := http.MethodGet
+							if redirect == http.StatusTemporaryRedirect {
+								wantMethod = http.MethodPost
+							}
+							assert.Equal(t, wantMethod, r.Method)
+							w.WriteHeader(http.StatusForbidden)
+							return
+						}
+						assert.Equal(t, http.MethodPost, r.Method)
+						http.Redirect(w, r, "/followed", redirect)
+					}))
+					defer server.Close()
+					c, reports := observeClient(t, server.URL, binding)
+					params := protocol.SendMessageParams{}
+					operation := protocol.MethodMessageSend
+					var err error
+					if streaming {
+						operation = protocol.MethodMessageStream
+						_, err = c.StreamMessage(context.Background(), params)
+					} else {
+						_, err = c.SendMessage(context.Background(), params)
+					}
+					require.ErrorContains(t, err, "403")
+					got := takeCompletion(t, reports, operation)
+					assert.ErrorContains(t, got.Err, "403")
+					wantStatus := http.StatusFound
+					if redirect == http.StatusTemporaryRedirect {
+						wantStatus = http.StatusForbidden
+					}
+					assert.Equal(t, wantStatus, got.HTTPStatus)
+					assertNoCompletion(t, reports)
+				})
+			}
+		}
+	}
+}
+
+func TestCallObserverRetainsJSONRPCStreamSetupErrorOnHTTP200(t *testing.T) {
+	c, reports := observedClient(t, protocol.ProtocolBindingJSONRPC,
+		reply(http.StatusOK, protocol.MediaTypeJSON+"; charset=utf-8", io.NopCloser(strings.NewReader(rpcError))))
+	_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorContains(t, err, "server did not respond with Content-Type")
+	var rpc *client.JSONRPCError
+	require.False(t, errors.As(err, &rpc))
+	got := takeCompletion(t, reports, protocol.MethodMessageStream)
+	require.Equal(t, http.StatusOK, got.HTTPStatus)
+	require.ErrorAs(t, got.Err, &rpc)
+	require.Equal(t, -32603, rpc.Code)
+	assert.ErrorContains(t, got.Err, "server did not respond with Content-Type")
+	assertNoCompletion(t, reports)
+}
+
 func TestCallObserverStreamOutcomes(t *testing.T) {
 	for _, binding := range bindings {
 		t.Run(binding, func(t *testing.T) {
