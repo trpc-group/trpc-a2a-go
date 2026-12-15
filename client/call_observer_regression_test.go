@@ -355,6 +355,19 @@ func TestCallObserverRejectsInvalidDirectMessages(t *testing.T) {
 			assert.NoError(t, got.Err)
 			assertNoCompletion(t, reports)
 		})
+		t.Run(binding+"/truncated frame after message", func(t *testing.T) {
+			// The stream ends in the middle of an empty data line, so the
+			// reply is not followed by a clean closure.
+			frames := sseFrame(boundResult(binding, messageResponse)) + "data:"
+			c, reports := observedClient(t, binding,
+				reply(http.StatusOK, protocol.MediaTypeEventStream, io.NopCloser(strings.NewReader(frames))))
+			events, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			require.NoError(t, err)
+			require.Len(t, drainStream(t, events), 1)
+			got := takeCompletion(t, reports, protocol.MethodMessageStream)
+			assert.ErrorIs(t, got.Err, io.ErrUnexpectedEOF)
+			assertNoCompletion(t, reports)
+		})
 	}
 }
 

@@ -337,7 +337,9 @@ func (c *A2AClient) processSSEStream(
 			// Read the next event from the stream.
 			eventBytes, eventType, err := reader.ReadEvent()
 			if err != nil {
-				streamErr = call.streamReadError(ctx, err, len(eventBytes) != 0)
+				// ReadEvent returns a non-nil, empty slice with io.EOF for an
+				// unterminated data line, and nil for a clean end of stream.
+				streamErr = call.streamReadError(ctx, err, eventBytes != nil)
 				switch {
 				case err == io.EOF:
 					log.Debugf("SSE stream ended (EOF) for request %s", reqID)
