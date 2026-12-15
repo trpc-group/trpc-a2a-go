@@ -105,3 +105,19 @@ func TestResubscribeTask_ChannelCapacity_Custom(t *testing.T) {
 			customBufSize)
 	}
 }
+
+func TestObservedReadAheadCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		channelSize int
+		want        int
+	}{
+		{channelSize: 0, want: observedReadAhead},
+		{channelSize: 8, want: observedReadAhead - 8},
+		{channelSize: observedReadAhead, want: 0},
+		{channelSize: observedReadAhead + 1, want: 0},
+	} {
+		if got := observedReadAheadCapacity(tc.channelSize); got != tc.want {
+			t.Errorf("observedReadAheadCapacity(%d) = %d, want %d", tc.channelSize, got, tc.want)
+		}
+	}
+}

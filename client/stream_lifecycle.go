@@ -8,18 +8,27 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 
 	"trpc.group/trpc-go/trpc-a2a-go/v2/protocol"
 )
 
-// observedReadAhead bounds how many parsed events an observed stream holds
-// for a consumer that is slower than the stream. It matches the default
-// channel size, so an observed stream buffers no more than the client already
-// does by default.
+// observedReadAhead is the total capacity budget an observed stream shares
+// between its consumer channel and internal read-ahead queue.
 const observedReadAhead = 1024
+
+// observedReadAheadCapacity returns the internal queue capacity that keeps an
+// observed stream's two queues within the observedReadAhead budget.
+func observedReadAheadCapacity(channelSize int) int {
+	if channelSize >= observedReadAhead {
+		return 0
+	}
+	return observedReadAhead - channelSize
+}
 
 // streamSignal reports when an established SSE stream must stop: the caller's
 // context ended, or the HTTP request behind it ended, as an http.Client
@@ -29,7 +38,6 @@ type streamSignal struct {
 	caller  context.Context
 	request context.Context
 	done    chan struct{}
-	once    sync.Once
 }
 
 func newStreamSignal(ctx context.Context, resp *http.Response) *streamSignal {
@@ -41,23 +49,28 @@ func newStreamSignal(ctx context.Context, resp *http.Response) *streamSignal {
 }
 
 // watch closes done on the first stop reason and returns a function that ends
-// the watch once the reader is finished.
+// the watch and waits for it to exit once the reader is finished.
 func (s *streamSignal) watch() func() {
 	finished := make(chan struct{})
+	exited := make(chan struct{})
 	var request <-chan struct{}
 	if s.request != nil {
 		request = s.request.Done()
 	}
 	go func() {
+		defer close(exited)
 		select {
 		case <-s.caller.Done():
 		case <-request:
 		case <-finished:
 			return
 		}
-		s.once.Do(func() { close(s.done) })
+		close(s.done)
 	}()
-	return func() { close(finished) }
+	return func() {
+		close(finished)
+		<-exited
+	}
 }
 
 // err reports why the stream stopped, or nil while it is still running.
@@ -69,6 +82,21 @@ func (s *streamSignal) err() error {
 		return s.request.Err()
 	}
 	return nil
+}
+
+// aborted reports whether the transport stopped the stream while the caller is
+// still active. It is checked before the reader closes the body, so the
+// request-context cancellation http.Client performs on a normal body Close is
+// not mistaken for a transport failure.
+func (s *streamSignal) aborted(err error) bool {
+	if s.caller.Err() != nil {
+		return false
+	}
+	if s.request != nil && s.request.Err() != nil {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // cancelStreamBody closes the response body when the caller cancels, so a read
@@ -110,27 +138,32 @@ func (b *cancelStreamBody) Close() error {
 }
 
 // deliverEvents forwards read-ahead events to the consumer in order and owns
-// closing eventsChan, so the reader can keep observing a stream whose consumer
-// is slower than the stream itself.
+// closing eventsChan. After a normal EOF it drains every queued event. A caller
+// cancellation or a genuine transport abort stops delivery immediately.
 func deliverEvents(
-	signal *streamSignal,
+	ctx context.Context,
+	abort <-chan struct{},
 	ahead <-chan protocol.StreamResponse,
 	eventsChan chan<- protocol.StreamResponse,
 ) {
 	defer close(eventsChan)
 	for {
 		select {
+		case <-ctx.Done():
+			return
+		case <-abort:
+			return
 		case event, ok := <-ahead:
 			if !ok {
 				return
 			}
 			select {
 			case eventsChan <- event:
-			case <-signal.done:
+			case <-ctx.Done():
+				return
+			case <-abort:
 				return
 			}
-		case <-signal.done:
-			return
 		}
 	}
 }

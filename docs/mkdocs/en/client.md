@@ -116,14 +116,17 @@ and `errors.As` for `*client.JSONRPCError` and `net.Error` (including `Timeout()
 For a Task stream, completion is recorded when a terminal or interrupted state
 is decoded, before that frame is sent on the channel. A direct Message stream
 must end cleanly, and it counts as a reply only when it carries exactly one
-Message with a `messageId` and a `role`; an empty or repeated Message reports
+Message with a non-empty `messageId`, `ROLE_AGENT`, and a non-empty `parts` list
+without null entries; an empty, repeated, or malformed Message reports
 `ErrInvalidDirectMessage` while the decoded frames still reach the caller.
 `StreamEventError` retains a skipped frame error separately from the final
 outcome; a later Task round end can supersede it. While a callback is set, the
-reader reads ahead of a slow consumer, holding up to 1024 undelivered events,
-so completion is recorded when the protocol reaches it rather than when the
-consumer catches up. The callback must be safe for concurrent use and return
-promptly.
+reader can read ahead of a slow consumer within a total pending-event capacity
+budget of 1024 shared with the consumer channel (`WithChannelSize`). With the
+default channel size there is no extra internal queue; smaller channels are
+topped up to the budget. Once the budget is full, backpressure resumes and
+`CompletedAt` can depend on how quickly the consumer reads. The callback must
+be safe for concurrent use and return promptly.
 
 ## Task management
 

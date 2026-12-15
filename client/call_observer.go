@@ -11,21 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
 	"sync/atomic"
 	"time"
 
 	"trpc.group/trpc-go/trpc-a2a-go/v2/internal/jsonrpc"
 	"trpc.group/trpc-go/trpc-a2a-go/v2/protocol"
-)
-
-const (
-	// streamSetupReadTimeout bounds how long an observation waits for the JSON
-	// body of a response that already failed stream setup.
-	streamSetupReadTimeout = 100 * time.Millisecond
-	// maxStreamSetupErrorBody bounds how much of that body is read.
-	maxStreamSetupErrorBody = 64 * 1024
 )
 
 // CallResultKind identifies the result observed by the protocol client.
@@ -179,47 +170,6 @@ func (o *callObservation) observeJSONRPCError(body []byte) {
 	}
 }
 
-// observeStreamSetupError inspects JSON responses to an SSE request within a
-// bounded size and wait. The caller still returns its Content-Type error.
-//
-// The read runs in its own goroutine because setup has already failed and
-// waiting on a stalled body would delay that error. The caller closes the body
-// right after, which ends the read for every transport body. A custom body
-// whose Close does not unblock Read keeps that goroutine until its Read
-// returns; an arbitrary io.Reader cannot be interrupted otherwise.
-func (o *callObservation) observeStreamSetupError(ctx context.Context, resp *http.Response) {
-	if o == nil {
-		return
-	}
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	const maxBody = maxStreamSetupErrorBody
-	if err != nil || mediaType != protocol.MediaTypeJSON || resp.ContentLength > maxBody {
-		return
-	}
-	type readResult struct {
-		body []byte
-		err  error
-	}
-	result := make(chan readResult, 1)
-	go func() {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-		result <- readResult{body: body, err: err}
-	}()
-	timer := time.NewTimer(streamSetupReadTimeout)
-	defer timer.Stop()
-	select {
-	case read := <-result:
-		o.addError(read.err)
-		if len(read.body) <= maxBody {
-			o.observeJSONRPCError(read.body)
-		}
-	case <-ctx.Done():
-		o.addError(ctx.Err())
-	case <-timer.C:
-		o.addError(errors.New("timed out reading A2A stream setup error"))
-	}
-}
-
 func (o *callObservation) finishUnary(ctx context.Context, response *protocol.SendMessageResponse, err error) {
 	if response != nil {
 		switch result := response.Result.(type) {
@@ -326,11 +276,22 @@ func (o *callObservation) validDirectReply() bool {
 	return o.frames == 1 && o.direct == 1 && !o.invalidDirect
 }
 
-// validDirectMessage reports whether a direct Message carries the fields the
-// A2A schema requires. The client still hands the decoded response to the
-// caller; this only keeps an empty reply from counting as a successful call.
+// validDirectMessage reports whether a direct reply carries the required A2A
+// Message fields: a non-empty messageId, the agent role, and a non-empty parts
+// list without null entries. The client still hands decoded frames to the
+// caller; this only keeps an incomplete reply from counting as a successful
+// call.
 func validDirectMessage(message *protocol.Message) bool {
-	return message != nil && message.MessageID != "" && message.Role != ""
+	if message == nil || message.MessageID == "" ||
+		message.Role != protocol.MessageRoleAgent || len(message.Parts) == 0 {
+		return false
+	}
+	for _, part := range message.Parts {
+		if part == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *callObservation) finish(ctx context.Context, err error) {

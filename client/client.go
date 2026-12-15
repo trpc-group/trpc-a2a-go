@@ -278,7 +278,6 @@ func (c *A2AClient) sendA2AStreamRequest(
 	}
 	// Check if the response is actually an event stream.
 	if !strings.Contains(resp.Header.Get("Content-Type"), protocol.MediaTypeEventStream) {
-		call.observeStreamSetupError(ctx, resp)
 		resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: server did not respond with Content-Type 'text/event-stream', got %s",
@@ -301,27 +300,34 @@ func (c *A2AClient) processSSEStream(
 ) {
 	signal := newStreamSignal(ctx, resp)
 	stopWatching := signal.watch()
-	defer stopWatching()
 	// Cancellation closes the body, so a read blocked on it returns instead
 	// of pinning this goroutine and its connection.
 	resp.Body = newCancelStreamBody(ctx, resp.Body)
-	// Ensure resources are cleaned up when the goroutine exits.
+	// Ensure resources are cleaned up when the goroutine exits. Stop the
+	// watcher before closing a completed body because http.Client cancels the
+	// request context on body Close when a timeout is configured.
 	defer resp.Body.Close()
+	defer stopWatching()
 	// A callback reports the round end when the protocol reaches it, so an
 	// observed stream reads ahead of a slow consumer through a bounded queue
 	// that a delivery goroutine drains in order. Without a callback the
 	// reader delivers directly and keeps applying backpressure.
+	var streamErr error
 	var ahead chan protocol.StreamResponse
+	var abort chan struct{}
 	if call != nil {
-		ahead = make(chan protocol.StreamResponse, observedReadAhead)
-		go deliverEvents(signal, ahead, eventsChan)
-		defer close(ahead)
+		ahead = make(chan protocol.StreamResponse, observedReadAheadCapacity(c.channelSize))
+		abort = make(chan struct{})
+		go deliverEvents(ctx, abort, ahead, eventsChan)
+		defer func() {
+			if signal.aborted(streamErr) {
+				close(abort)
+			}
+			close(ahead)
+		}()
+		defer func() { call.finishStream(ctx, streamErr) }()
 	} else {
 		defer close(eventsChan)
-	}
-	var streamErr error
-	if call != nil {
-		defer func() { call.finishStream(ctx, streamErr) }()
 	}
 
 	reader := sse.NewEventReader(resp.Body, sse.WithBuffer(make([]byte, c.initialBufSize), c.maxBufSize))

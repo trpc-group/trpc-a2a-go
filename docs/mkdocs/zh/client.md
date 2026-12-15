@@ -176,11 +176,14 @@ context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessag
 通过 `errors.As` 读取 `*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
 
 Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道。直接 Message
-流需要确认正常结束，并且只有恰好携带一条带 `messageId` 和 `role` 的 Message 才算
-有效回复；空消息或重复消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。
-被跳过的帧错误单独记录在 `StreamEventError`；若随后收到 Task 本轮结束状态，该帧错误
-不作为最终 `Err`。设置回调后，读取协程会领先于慢消费者，最多暂存 1024 个未投递事件，
-因此完成时间按协议轮次结束记录，不受消费速度影响。回调必须支持并发并尽快返回。
+流需要确认正常结束，并且只有恰好携带一条 Message，且具有非空 `messageId`、
+`ROLE_AGENT`、非空 `parts` 列表且不含 null 元素时，才算有效回复；空消息、重复消息或
+字段不合规的消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。被跳过的帧
+错误单独记录在 `StreamEventError`；若随后收到 Task 本轮结束状态，该帧错误不作为最终
+`Err`。设置回调后，读取协程可以在慢消费者前面预读，但与消费者事件通道
+（`WithChannelSize`）共享总计 1024 个待处理事件的容量预算。默认通道容量下没有额外的
+内部队列，通道更小时由内部队列补足差额。预算用满后恢复反压，此时 `CompletedAt`
+可能受消费速度影响。回调必须支持并发并尽快返回。
 
 ## 任务管理
 

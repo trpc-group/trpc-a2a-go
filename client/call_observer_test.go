@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,19 +312,41 @@ func TestCallObserverUsesLastSendPOSTStatus(t *testing.T) {
 	}
 }
 
-func TestCallObserverRetainsJSONRPCStreamSetupErrorOnHTTP200(t *testing.T) {
-	c, reports := observedClient(t, protocol.ProtocolBindingJSONRPC,
-		reply(http.StatusOK, protocol.MediaTypeJSON+"; charset=utf-8", io.NopCloser(strings.NewReader(rpcError))))
-	_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
-	require.ErrorContains(t, err, "server did not respond with Content-Type")
-	var rpc *client.JSONRPCError
-	require.False(t, errors.As(err, &rpc))
-	got := takeCompletion(t, reports, protocol.MethodMessageStream)
-	require.Equal(t, http.StatusOK, got.HTTPStatus)
-	require.ErrorAs(t, got.Err, &rpc)
-	require.Equal(t, -32603, rpc.Code)
-	assert.ErrorContains(t, got.Err, "server did not respond with Content-Type")
-	assertNoCompletion(t, reports)
+type readCloseTracker struct {
+	reader io.Reader
+	reads  atomic.Int32
+	closes atomic.Int32
+}
+
+func (b *readCloseTracker) Read(p []byte) (int, error) {
+	b.reads.Add(1)
+	return b.reader.Read(p)
+}
+
+func (b *readCloseTracker) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestCallObserverClosesUnreadStreamSetupErrorBody(t *testing.T) {
+	for _, binding := range bindings {
+		t.Run(binding, func(t *testing.T) {
+			body := &readCloseTracker{reader: strings.NewReader(rpcError)}
+			c, reports := observedClient(t, binding,
+				reply(http.StatusOK, protocol.MediaTypeJSON+"; charset=utf-8", body))
+			_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			require.ErrorContains(t, err, "Content-Type")
+			got := takeCompletion(t, reports, protocol.MethodMessageStream)
+			assert.Equal(t, http.StatusOK, got.HTTPStatus)
+			assert.Equal(t, client.CallResultNone, got.ResultKind)
+			assert.ErrorContains(t, got.Err, "Content-Type")
+			var rpc *client.JSONRPCError
+			assert.False(t, errors.As(got.Err, &rpc), "the unread error body must not be parsed")
+			assert.Zero(t, body.reads.Load())
+			assert.Equal(t, int32(1), body.closes.Load())
+			assertNoCompletion(t, reports)
+		})
+	}
 }
 
 func TestCallObserverStreamOutcomes(t *testing.T) {
