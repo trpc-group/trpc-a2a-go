@@ -20,6 +20,14 @@ import (
 	"trpc.group/trpc-go/trpc-a2a-go/v2/protocol"
 )
 
+const (
+	// streamSetupReadTimeout bounds how long an observation waits for the JSON
+	// body of a response that already failed stream setup.
+	streamSetupReadTimeout = 100 * time.Millisecond
+	// maxStreamSetupErrorBody bounds how much of that body is read.
+	maxStreamSetupErrorBody = 64 * 1024
+)
+
 // CallResultKind identifies the result observed by the protocol client.
 type CallResultKind string
 
@@ -35,6 +43,11 @@ const (
 // ErrIncompleteStream indicates that the stream closed without a direct
 // Message or a Task round end.
 var ErrIncompleteStream = errors.New("A2A stream ended before a message or task round end")
+
+// ErrInvalidDirectMessage indicates that a direct Message response did not
+// carry exactly one valid Message. A2A answers a call with a single Message,
+// after which the response ends.
+var ErrInvalidDirectMessage = errors.New("A2A response is not one valid direct message")
 
 // JSONRPCError is an error response from the JSON-RPC binding. Use errors.As
 // to inspect its Code, Message, or Data.
@@ -57,9 +70,12 @@ type CallCompletion struct {
 }
 
 type callObservation struct {
-	callback func(context.Context, CallCompletion)
-	started  time.Time
-	result   CallCompletion
+	callback      func(context.Context, CallCompletion)
+	started       time.Time
+	result        CallCompletion
+	frames        int  // Result frames decoded while the call was pending.
+	direct        int  // Direct Message frames among them.
+	invalidDirect bool // A direct Message frame was missing its required fields.
 }
 
 func (c *A2AClient) startCall(operation string) *callObservation {
@@ -81,28 +97,32 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	observed := &sendPostTransport{next: transport}
+	observed := &sendPostTransport{next: transport, target: req.URL.String()}
 	observed.status.Store(-1)
 	client := *c.httpClient
 	client.Transport = observed
 	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
-	if status := observed.status.Load(); status >= 0 {
-		call.result.HTTPStatus = int(status)
-	} else if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
-		// A custom handler can return its own response without using the supplied client.
+	// The response the handler returns is the final answer to the Send POST,
+	// including after redirects and handler retries. The transport answers for
+	// handlers that report no POST response, such as one that closes a non-2xx
+	// body and returns only an error.
+	if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
 		call.result.HTTPStatus = resp.StatusCode
+	} else if status := observed.status.Load(); status >= 0 {
+		call.result.HTTPStatus = int(status)
 	}
 	return resp, err
 }
 
 type sendPostTransport struct {
 	next   http.RoundTripper
+	target string
 	status atomic.Int32
 }
 
 func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
-	if req.Method == http.MethodPost {
+	if t.belongsToSend(req) {
 		var status int
 		if resp != nil {
 			status = resp.StatusCode
@@ -110,6 +130,25 @@ func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		t.status.Store(int32(status))
 	}
 	return resp, err
+}
+
+// belongsToSend reports whether req is the Send POST or a redirect hop the
+// http.Client created for it. Other requests a custom handler issues through
+// the same client, such as an auxiliary POST, are neither.
+func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
+	if req.Method != http.MethodPost {
+		return false
+	}
+	return req.Response != nil || req.URL.String() == t.target
+}
+
+// CancelRequest keeps the pre-Go 1.7 cancellation path working. http.Client
+// calls it on the RoundTripper it was given, which is this wrapper, when the
+// client Timeout expires.
+func (t *sendPostTransport) CancelRequest(req *http.Request) {
+	if canceler, ok := t.next.(interface{ CancelRequest(*http.Request) }); ok {
+		canceler.CancelRequest(req)
+	}
 }
 
 func (t *sendPostTransport) CloseIdleConnections() {
@@ -142,12 +181,18 @@ func (o *callObservation) observeJSONRPCError(body []byte) {
 
 // observeStreamSetupError inspects JSON responses to an SSE request within a
 // bounded size and wait. The caller still returns its Content-Type error.
+//
+// The read runs in its own goroutine because setup has already failed and
+// waiting on a stalled body would delay that error. The caller closes the body
+// right after, which ends the read for every transport body. A custom body
+// whose Close does not unblock Read keeps that goroutine until its Read
+// returns; an arbitrary io.Reader cannot be interrupted otherwise.
 func (o *callObservation) observeStreamSetupError(ctx context.Context, resp *http.Response) {
 	if o == nil {
 		return
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	const maxBody = 64 * 1024
+	const maxBody = maxStreamSetupErrorBody
 	if err != nil || mediaType != protocol.MediaTypeJSON || resp.ContentLength > maxBody {
 		return
 	}
@@ -160,7 +205,7 @@ func (o *callObservation) observeStreamSetupError(ctx context.Context, resp *htt
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 		result <- readResult{body: body, err: err}
 	}()
-	timer := time.NewTimer(250 * time.Millisecond)
+	timer := time.NewTimer(streamSetupReadTimeout)
 	defer timer.Stop()
 	select {
 	case read := <-result:
@@ -183,6 +228,9 @@ func (o *callObservation) finishUnary(ctx context.Context, response *protocol.Se
 			o.result.TaskState = result.Status.State
 		case *protocol.Message:
 			o.result.ResultKind = CallResultMessage
+			if err == nil && !validDirectMessage(result) {
+				err = ErrInvalidDirectMessage
+			}
 		default:
 			err = errors.New("A2A SendMessage response is missing a message or task")
 		}
@@ -204,9 +252,12 @@ func (o *callObservation) observeStreamEvent(ctx context.Context, event protocol
 	if !o.pending() {
 		return
 	}
+	o.frames++
 	var state protocol.TaskState
 	switch result := event.Result.(type) {
 	case *protocol.Message:
+		o.direct++
+		o.invalidDirect = o.invalidDirect || !validDirectMessage(result)
 		if o.result.ResultKind == CallResultNone {
 			o.result.ResultKind = CallResultMessage
 		}
@@ -222,7 +273,7 @@ func (o *callObservation) observeStreamEvent(ctx context.Context, event protocol
 	o.result.ResultKind = CallResultTask
 	o.result.TaskState = state
 	if state.Terminal() || state == protocol.TaskStateInputRequired || state == protocol.TaskStateAuthRequired {
-		o.finish(ctx, nil)
+		o.finish(ctx, o.directReplyError())
 	}
 }
 
@@ -250,11 +301,36 @@ func (o *callObservation) finishStream(ctx context.Context, err error) {
 	}
 	if err == nil {
 		err = o.result.StreamEventError
-		if err == nil && o.result.ResultKind != CallResultMessage {
-			err = ErrIncompleteStream
-		}
+	}
+	if err == nil {
+		err = o.directReplyError()
+	}
+	if err == nil && o.result.ResultKind != CallResultMessage {
+		err = ErrIncompleteStream
 	}
 	o.finish(ctx, err)
+}
+
+// directReplyError reports why a stream that carried a direct Message is not
+// a valid direct reply, or nil when it is one or carried no Message at all.
+func (o *callObservation) directReplyError() error {
+	if o.direct > 0 && !o.validDirectReply() {
+		return ErrInvalidDirectMessage
+	}
+	return nil
+}
+
+// validDirectReply reports whether the stream carried exactly one valid
+// direct Message and no other result frame.
+func (o *callObservation) validDirectReply() bool {
+	return o.frames == 1 && o.direct == 1 && !o.invalidDirect
+}
+
+// validDirectMessage reports whether a direct Message carries the fields the
+// A2A schema requires. The client still hands the decoded response to the
+// caller; this only keeps an empty reply from counting as a successful call.
+func validDirectMessage(message *protocol.Message) bool {
+	return message != nil && message.MessageID != "" && message.Role != ""
 }
 
 func (o *callObservation) finish(ctx context.Context, err error) {

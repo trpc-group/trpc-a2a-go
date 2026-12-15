@@ -150,9 +150,12 @@ func WithHTTPReqHandler(handler HTTPReqHandler) Option {
 //
 // The callback runs inline in the caller for unary calls and stream setup
 // failures, or in the SSE reader for established streams. A Task round end
-// is reported before the corresponding event is delivered. The callback
-// must be safe for concurrent calls and must not block, wait for stream events,
-// or panic. Discovery, task queries and resubscriptions are not observed.
+// is reported before the corresponding event is delivered. While a callback
+// is set, the reader also reads ahead of a slow consumer, holding up to 1024
+// undelivered events, so the round end is observed when the protocol reaches
+// it rather than when the consumer catches up. The callback must be safe for
+// concurrent calls and must not block, wait for stream events, or panic.
+// Discovery, task queries and resubscriptions are not observed.
 func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
 	return func(c *A2AClient) {
 		c.callCompletionCallback = callback

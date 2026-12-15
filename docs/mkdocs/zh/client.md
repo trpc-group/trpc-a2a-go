@@ -172,13 +172,15 @@ JSON-RPC 和 HTTP+JSON 下，每次 `SendMessage` 或 `StreamMessage` 调用都�
 `CallCompletion` 提供 A2A 操作名、HTTP 状态、结果类型、最近的 Task 状态、错误、
 本地完成时间和耗时。Task 状态和 `Err` 需分开判断：HTTP 200 且 `Err == nil` 时，
 `FAILED` 仍是失败的任务，`SUBMITTED` 仍只是提交后的快照。可通过 `errors.Is` 判断
-context 错误和 `client.ErrIncompleteStream`，通过 `errors.As` 读取
-`*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
+context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessage`，
+通过 `errors.As` 读取 `*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
 
 Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道。直接 Message
-流需要确认正常结束。被跳过的帧错误单独记录在 `StreamEventError`；若随后收到 Task
-本轮结束状态，该帧错误不作为最终 `Err`。回调必须支持并发并尽快返回。调用方应持续
-读取事件或取消 context；通道满时，后续帧的读取可能推迟。
+流需要确认正常结束，并且只有恰好携带一条带 `messageId` 和 `role` 的 Message 才算
+有效回复；空消息或重复消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。
+被跳过的帧错误单独记录在 `StreamEventError`；若随后收到 Task 本轮结束状态，该帧错误
+不作为最终 `Err`。设置回调后，读取协程会领先于慢消费者，最多暂存 1024 个未投递事件，
+因此完成时间按协议轮次结束记录，不受消费速度影响。回调必须支持并发并尽快返回。
 
 ## 任务管理
 

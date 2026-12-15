@@ -110,15 +110,20 @@ queries, and resubscriptions are not counted. It does not export metrics itself.
 last Task state, error, local completion time, and elapsed duration. Interpret
 the Task state separately from `Err`: HTTP 200 and `Err == nil` do not make a
 `FAILED` Task or a `SUBMITTED` snapshot a completed Task. Use `errors.Is` for
-context errors and `client.ErrIncompleteStream`, and `errors.As` for
-`*client.JSONRPCError` and `net.Error` (including `Timeout()`).
+context errors, `client.ErrIncompleteStream` and `client.ErrInvalidDirectMessage`,
+and `errors.As` for `*client.JSONRPCError` and `net.Error` (including `Timeout()`).
 
 For a Task stream, completion is recorded when a terminal or interrupted state
 is decoded, before that frame is sent on the channel. A direct Message stream
-must end cleanly. `StreamEventError` retains a skipped frame error separately
-from the final outcome; a later Task round end can supersede it. The callback
-must be safe for concurrent use and return promptly. Drain the stream or cancel
-its context; a full channel can delay the read of a subsequent frame.
+must end cleanly, and it counts as a reply only when it carries exactly one
+Message with a `messageId` and a `role`; an empty or repeated Message reports
+`ErrInvalidDirectMessage` while the decoded frames still reach the caller.
+`StreamEventError` retains a skipped frame error separately from the final
+outcome; a later Task round end can supersede it. While a callback is set, the
+reader reads ahead of a slow consumer, holding up to 1024 undelivered events,
+so completion is recorded when the protocol reaches it rather than when the
+consumer catches up. The callback must be safe for concurrent use and return
+promptly.
 
 ## Task management
 
