@@ -169,6 +169,21 @@ func WithMiddleware(middlewares ...Middleware) Option {
 	}
 }
 
+// WithCallCompletionCallback reports one observation per SendMessage or
+// StreamMessage call. A nil callback disables observation (the default).
+//
+// The callback runs inline in the caller for unary calls and stream setup
+// failures, or in the SSE reader for established streams. The reader reports
+// a Task round end before handing the corresponding event to the caller.
+// The callback must be safe for concurrent use and return promptly without
+// waiting for stream events. Agent Card lookup, task operations, and
+// resubscription do not generate observations.
+func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
+	return func(c *A2AClient) {
+		c.callCompletionCallback = callback
+	}
+}
+
 // RequestOption is a functional option type for configuring individual requests.
 type RequestOption func(*requestConfig)
 

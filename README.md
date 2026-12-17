@@ -24,6 +24,7 @@ tRPC AI ecosystem
 ## Table of Contents
 
 - [Quick Start](#quick-start)
+- [Client Call Completion](#client-call-completion)
 - [Examples](#examples)
   - [Simple Example](#1-simple-example-examplessimple)
   - [Streaming Examples](#2-streaming-examples-examplesstreaming)
@@ -76,6 +77,31 @@ go run main.go --no-stream
 # Use a specific session ID
 go run main.go --session "your-session-id"
 ```
+
+## Client Call Completion
+
+Pass `client.WithCallCompletionCallback` to `client.NewA2AClient` with a
+`func(context.Context, client.CallCompletion)`. The callback runs once for
+each `SendMessage` (`message/send`) or `StreamMessage` (`message/stream`)
+call, including request and stream setup failures. It is disabled by default.
+Agent Card requests, task queries, and resubscriptions generate no callbacks.
+
+`CallCompletion` reports the operation, last Send POST status (zero without a
+response), result kind, last task state, error, completion time, and duration.
+Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
+`Err`. A `submitted` task from a nonblocking call is a snapshot. Use
+`errors.As` for `*client.JSONRPCError` or `net.Error` and
+`errors.Is` for cancellation, `client.ErrIncompleteStream`, and
+`client.ErrInvalidDirectMessage`.
+
+A v0.2.x task stream is reported when the client decodes a status update with
+`final: true`, a terminal state, or a state waiting for input or authentication.
+A direct reply completes when the stream ends cleanly after one valid agent
+message. A later task round end can still complete a call with a skipped
+frame error in `StreamEventError`. When the event channel is smaller than
+the default capacity of 1024, the observer can use the difference to read
+ahead. Once the queues fill, normal backpressure applies. Callbacks must
+be safe for concurrent use and return promptly.
 
 ## Examples
 
