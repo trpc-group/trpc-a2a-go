@@ -12,7 +12,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"trpc.group/trpc-go/trpc-a2a-go/v2/internal/jsonrpc"
@@ -74,7 +74,7 @@ func (c *A2AClient) startCall(operation string) *callObservation {
 		return nil
 	}
 	return &callObservation{
-		callback: c.callCompletionCallback,
+		callback: *c.callCompletionCallback,
 		started:  time.Now(),
 		result:   CallCompletion{Operation: operation},
 	}
@@ -89,7 +89,6 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 		transport = http.DefaultTransport
 	}
 	observed := &sendPostTransport{next: transport, target: req.URL.String()}
-	observed.status.Store(-1)
 	client := *c.httpClient
 	client.Transport = observed
 	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
@@ -99,8 +98,8 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	// body and returns only an error.
 	if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
 		call.result.HTTPStatus = resp.StatusCode
-	} else if status := observed.status.Load(); status >= 0 {
-		call.result.HTTPStatus = int(status)
+	} else if status, ok := observed.lastStatus(); ok {
+		call.result.HTTPStatus = status
 	}
 	return resp, err
 }
@@ -108,17 +107,33 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 type sendPostTransport struct {
 	next   http.RoundTripper
 	target string
-	status atomic.Int32
+
+	mu       sync.Mutex
+	status   int
+	recorded bool
+}
+
+func (t *sendPostTransport) recordStatus(resp *http.Response) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.recorded = true
+	if resp != nil {
+		t.status = resp.StatusCode
+	} else {
+		t.status = 0
+	}
+}
+
+func (t *sendPostTransport) lastStatus() (int, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status, t.recorded
 }
 
 func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
 	if t.belongsToSend(req) {
-		var status int
-		if resp != nil {
-			status = resp.StatusCode
-		}
-		t.status.Store(int32(status))
+		t.recordStatus(resp)
 	}
 	return resp, err
 }

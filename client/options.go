@@ -158,7 +158,11 @@ func WithHTTPReqHandler(handler HTTPReqHandler) Option {
 // Discovery, task queries and resubscriptions are not observed.
 func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
 	return func(c *A2AClient) {
-		c.callCompletionCallback = callback
+		if callback == nil {
+			c.callCompletionCallback = nil
+			return
+		}
+		c.callCompletionCallback = &callback
 	}
 }
 

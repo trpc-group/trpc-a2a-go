@@ -45,7 +45,9 @@ type A2AClient struct {
 	binding         clientBinding
 	tenant          string
 
-	callCompletionCallback func(context.Context, CallCompletion)
+	// callCompletionCallback points at the optional observer callback. A
+	// pointer keeps A2AClient comparable; a func field would not.
+	callCompletionCallback *func(context.Context, CallCompletion)
 
 	maxBufSize     int
 	initialBufSize int
