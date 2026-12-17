@@ -106,7 +106,7 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
 		call.result.HTTPStatus = resp.StatusCode
 	} else {
-		call.result.HTTPStatus = int(observed.status.Load())
+		call.result.HTTPStatus = observed.statusCode()
 	}
 	return resp, err
 }
@@ -120,7 +120,7 @@ type sendPostBody struct {
 
 type sendPostTransport struct {
 	next   http.RoundTripper
-	status atomic.Int32
+	status atomic.Value // int
 }
 
 func (t *sendPostTransport) wrapBody(body io.ReadCloser) io.ReadCloser {
@@ -138,9 +138,14 @@ func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if resp != nil {
 			status = resp.StatusCode
 		}
-		t.status.Store(int32(status))
+		t.status.Store(status)
 	}
 	return resp, err
+}
+
+func (t *sendPostTransport) statusCode() int {
+	status, _ := t.status.Load().(int)
+	return status
 }
 
 // CancelRequest preserves http.Client.Timeout for legacy custom transports.
