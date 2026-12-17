@@ -7,7 +7,6 @@
 package client_test
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -178,7 +177,7 @@ func (r *startedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestCallObserverCompletesBeforeSlowConsumer(t *testing.T) {
+func TestCallObserverCompletesBeforeConsumerReads(t *testing.T) {
 	for _, binding := range bindings {
 		for _, task := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/task=%t", binding, task), func(t *testing.T) {
@@ -193,8 +192,7 @@ func TestCallObserverCompletesBeforeSlowConsumer(t *testing.T) {
 				}
 				body := &startedReader{Reader: strings.NewReader(frames), read: make(chan struct{})}
 				c, reports := observedClient(t, binding,
-					reply(http.StatusOK, protocol.MediaTypeEventStream, io.NopCloser(body)),
-					client.WithChannelSize(0))
+					reply(http.StatusOK, protocol.MediaTypeEventStream, io.NopCloser(body)))
 				events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
 				require.NoError(t, err)
 				select {
@@ -202,8 +200,8 @@ func TestCallObserverCompletesBeforeSlowConsumer(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("did not read response bytes")
 				}
-				// Nobody receives from the unbuffered channel yet, so the
-				// completion has to come from the reader alone.
+				// Nobody has received from the buffered channel yet; the
+				// completion comes from the reader alone.
 				got := takeCompletion(t, reports, protocol.MethodMessageStream)
 				assert.NoError(t, got.Err)
 				if task {
@@ -218,193 +216,76 @@ func TestCallObserverCompletesBeforeSlowConsumer(t *testing.T) {
 	}
 }
 
-func TestCallObserverHTTPClientTimeoutWithSlowConsumer(t *testing.T) {
+// A client timeout while the caller is not reading must not discard an event
+// the reader already decoded. Delivery keeps the existing backpressure: the
+// decoded frame stays pending until the consumer receives it, and the stream
+// then ends with the timeout error.
+func TestStreamKeepsDecodedEventAfterClientTimeout(t *testing.T) {
 	const timeout = 120 * time.Millisecond
 	binding := protocol.ProtocolBindingJSONRPC
-	remoteCanceled := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set("Content-Type", protocol.MediaTypeEventStream)
-		_, _ = io.WriteString(w, statusFrame(binding, protocol.TaskStateWorking))
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-		close(remoteCanceled)
-	}))
-	defer server.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c, reports := observeClient(t, server.URL, binding, client.WithChannelSize(0), client.WithTimeout(timeout))
-	events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
-	require.NoError(t, err)
-	select {
-	case <-remoteCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server did not observe the HTTP client timeout")
-	}
-	// The caller never reads and never cancels, so only the transport
-	// timeout can end the stream.
-	got := takeCompletion(t, reports, protocol.MethodMessageStream)
-	require.Error(t, got.Err)
-	var netErr net.Error
-	require.ErrorAs(t, got.Err, &netErr)
-	assert.True(t, netErr.Timeout())
-	cancel()
-	drainStream(t, events)
-	assertNoCompletion(t, reports)
-}
-
-func TestCallObserverDrainsReadAheadOnNormalEOFWithClientTimeout(t *testing.T) {
-	const (
-		trials     = 10
-		eventCount = 1025 // One more than the shared pending-event budget.
-	)
-	binding := protocol.ProtocolBindingJSONRPC
-	wire := strings.Repeat(statusFrame(binding, protocol.TaskStateWorking), eventCount-1) +
-		statusFrame(binding, protocol.TaskStateCompleted)
-	requests := make(chan context.Context, 1)
-	transport := &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			clientConn, serverConn := net.Pipe()
-			go func() {
-				defer serverConn.Close()
-				req, err := http.ReadRequest(bufio.NewReader(serverConn))
-				if err != nil {
-					return
+	for _, observe := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("observe=%t/terminal=%t", observe, terminal), func(t *testing.T) {
+				state := protocol.TaskStateWorking
+				if terminal {
+					state = protocol.TaskStateCompleted
 				}
-				_, _ = io.Copy(io.Discard, req.Body)
-				_ = req.Body.Close()
-				_, _ = fmt.Fprintf(
-					serverConn,
-					"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-					len(wire),
-					wire,
-				)
-			}()
-			return clientConn, nil
-		},
-	}
-	defer transport.CloseIdleConnections()
-	handler := client.WithHTTPReqHandler(requestHandlerFunc(
-		func(_ context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-			resp, err := hc.Do(req) //nolint:gosec // The test transport only answers the fixed example.test URL.
-			if err == nil {
-				requests <- resp.Request.Context()
-			}
-			return resp, err
-		},
-	))
-	c, reports := observeClient(t, "http://example.test/a2a", binding,
-		client.WithHTTPClient(&http.Client{Timeout: 5 * time.Second, Transport: transport}),
-		handler,
-	)
-	for i := 0; i < trials; i++ {
-		events, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
-		require.NoError(t, err)
-		call := takeCompletion(t, reports, protocol.MethodMessageStream)
-		require.NoError(t, call.Err)
-		require.Equal(t, client.CallResultTask, call.ResultKind)
-		require.Equal(t, protocol.TaskStateCompleted, call.TaskState)
-		requestCtx := <-requests
-		select {
-		case <-requestCtx.Done():
-		case <-time.After(time.Second):
-			t.Fatal("request context did not end on ordinary response body close")
+				remoteCanceled := make(chan struct{})
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", protocol.MediaTypeEventStream)
+					_, _ = io.WriteString(w, statusFrame(binding, state))
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					close(remoteCanceled)
+				}))
+				defer server.Close()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var reports <-chan client.CallCompletion
+				var c *client.A2AClient
+				if observe {
+					c, reports = observeClient(t, server.URL, binding,
+						client.WithChannelSize(0), client.WithTimeout(timeout))
+				} else {
+					var err error
+					c, err = client.NewA2AClient(server.URL,
+						client.WithProtocolBinding(binding),
+						client.WithChannelSize(0),
+						client.WithTimeout(timeout))
+					require.NoError(t, err)
+				}
+				events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
+				require.NoError(t, err)
+				// The caller neither reads nor cancels until the HTTP client
+				// timeout has fired.
+				select {
+				case <-remoteCanceled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("server did not observe the HTTP client timeout")
+				}
+				// The decoded frame still reaches the caller, and the channel
+				// closes afterwards.
+				frames := drainStream(t, events)
+				require.Len(t, frames, 1)
+				update := frames[0].GetStatusUpdate()
+				require.NotNil(t, update)
+				assert.Equal(t, state, update.Status.State)
+				if observe {
+					got := takeCompletion(t, reports, protocol.MethodMessageStream)
+					assert.Equal(t, state, got.TaskState)
+					if terminal {
+						assert.NoError(t, got.Err)
+					} else {
+						var netErr net.Error
+						require.ErrorAs(t, got.Err, &netErr)
+						assert.True(t, netErr.Timeout())
+					}
+					assertNoCompletion(t, reports)
+				}
+			})
 		}
-		frames := drainStream(t, events)
-		require.Len(t, frames, eventCount)
-		last := frames[len(frames)-1].GetStatusUpdate()
-		require.NotNil(t, last)
-		require.Equal(t, protocol.TaskStateCompleted, last.Status.State)
-		assertNoCompletion(t, reports)
-	}
-}
-
-type closeSignalBody struct {
-	io.Reader
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (b *closeSignalBody) Close() error {
-	b.once.Do(func() { close(b.closed) })
-	return nil
-}
-
-func TestCallObserverStopsDeliveryOnCancelAfterReaderExit(t *testing.T) {
-	for _, binding := range bindings {
-		t.Run(binding, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			body := &closeSignalBody{
-				Reader: strings.NewReader(statusFrame(binding, protocol.TaskStateCompleted)),
-				closed: make(chan struct{}),
-			}
-			c, reports := observedClient(t, binding,
-				reply(http.StatusOK, protocol.MediaTypeEventStream, body),
-				client.WithChannelSize(0),
-			)
-			events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
-			require.NoError(t, err)
-			got := takeCompletion(t, reports, protocol.MethodMessageStream)
-			require.NoError(t, got.Err)
-			select {
-			case <-body.closed:
-			case <-time.After(time.Second):
-				t.Fatal("reader did not close the response body")
-			}
-			// The reader has exited, so only the caller context can stop a
-			// delivery goroutine blocked on the consumer.
-			cancel()
-			select {
-			case _, ok := <-events:
-				require.False(t, ok, "cancelled stream must close")
-			case <-time.After(time.Second):
-				t.Fatal("events channel did not close after caller cancellation")
-			}
-			assertNoCompletion(t, reports)
-		})
-	}
-}
-
-type closeUnblocksBody struct {
-	started chan struct{}
-	closed  chan struct{}
-	once    sync.Once
-}
-
-func (r *closeUnblocksBody) Read([]byte) (int, error) {
-	close(r.started)
-	<-r.closed
-	return 0, io.ErrClosedPipe
-}
-
-func (r *closeUnblocksBody) Close() error {
-	r.once.Do(func() { close(r.closed) })
-	return nil
-}
-
-func TestCallObserverCancelInterruptsBlockedBody(t *testing.T) {
-	for _, binding := range bindings {
-		t.Run(binding, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			body := &closeUnblocksBody{started: make(chan struct{}), closed: make(chan struct{})}
-			defer body.Close()
-			c, reports := observedClient(t, binding, reply(http.StatusOK, protocol.MediaTypeEventStream, body))
-			events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
-			require.NoError(t, err)
-			select {
-			case <-body.started:
-			case <-time.After(time.Second):
-				t.Fatal("reader did not start")
-			}
-			cancel()
-			got := takeCompletion(t, reports, protocol.MethodMessageStream)
-			assert.ErrorIs(t, got.Err, context.Canceled)
-			drainStream(t, events)
-			assertNoCompletion(t, reports)
-		})
 	}
 }
 

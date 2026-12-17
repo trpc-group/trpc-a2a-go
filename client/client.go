@@ -298,46 +298,22 @@ func (c *A2AClient) processSSEStream(
 	eventsChan chan<- protocol.StreamResponse,
 	call *callObservation,
 ) {
-	signal := newStreamSignal(ctx, resp)
-	stopWatching := signal.watch()
-	// Cancellation closes the body, so a read blocked on it returns instead
-	// of pinning this goroutine and its connection.
-	resp.Body = newCancelStreamBody(ctx, resp.Body)
-	// Ensure resources are cleaned up when the goroutine exits. Stop the
-	// watcher before closing a completed body because http.Client cancels the
-	// request context on body Close when a timeout is configured.
+	// Ensure resources are cleaned up when the goroutine exits.
 	defer resp.Body.Close()
-	defer stopWatching()
-	// A callback reports the round end when the protocol reaches it, so an
-	// observed stream reads ahead of a slow consumer through a bounded queue
-	// that a delivery goroutine drains in order. Without a callback the
-	// reader delivers directly and keeps applying backpressure.
+	defer close(eventsChan)
 	var streamErr error
-	var ahead chan protocol.StreamResponse
-	var abort chan struct{}
 	if call != nil {
-		ahead = make(chan protocol.StreamResponse, observedReadAheadCapacity(c.channelSize))
-		abort = make(chan struct{})
-		go deliverEvents(ctx, abort, ahead, eventsChan)
-		defer func() {
-			if signal.aborted(streamErr) {
-				close(abort)
-			}
-			close(ahead)
-		}()
 		defer func() { call.finishStream(ctx, streamErr) }()
-	} else {
-		defer close(eventsChan)
 	}
 
 	reader := sse.NewEventReader(resp.Body, sse.WithBuffer(make([]byte, c.initialBufSize), c.maxBufSize))
 	log.Debugf("SSE Processor started for request %s", reqID)
 	for {
 		select {
-		case <-signal.done:
-			// The caller canceled, or the HTTP request ended behind it.
-			log.Debugf("SSE stream stopped for request %s: %v", reqID, signal.err())
-			streamErr = signal.err()
+		case <-ctx.Done():
+			// Context canceled (e.g., timeout or manual cancellation by caller).
+			log.Debugf("SSE context canceled for request %s: %v", reqID, ctx.Err())
+			streamErr = ctx.Err()
 			return
 		default:
 			// Read the next event from the stream.
@@ -364,7 +340,6 @@ func (c *A2AClient) processSSEStream(
 			}
 			// Handle close event immediately before any other processing.
 			if eventType == protocol.EventClose {
-				streamErr = signal.err()
 				log.Debugf(
 					"Received explicit '%s' event from server for request %s. Data: %s",
 					protocol.EventClose, reqID, string(eventBytes),
@@ -390,22 +365,17 @@ func (c *A2AClient) processSSEStream(
 			call.observeStreamEvent(ctx, event)
 			log.Debugf("Received event for task %s: %v", reqID, event)
 
-			// Hand the deserialized event to the caller's channel, or to the
-			// read-ahead queue when one is in use. Use a select to avoid
-			// blocking if the caller isn't reading fast enough or if the
-			// stream stopped concurrently.
-			target := eventsChan
-			if ahead != nil {
-				target = ahead
-			}
+			// Send the deserialized event to the caller's channel.
+			// Use a select to avoid blocking if the caller isn't reading fast enough
+			// or if the context was canceled concurrently.
 			select {
-			case target <- event:
-				// Event handed off successfully.
-			case <-signal.done:
-				streamErr = signal.err()
+			case eventsChan <- event:
+				// Event sent successfully.
+			case <-ctx.Done():
+				streamErr = ctx.Err()
 				log.Debugf(
-					"SSE stream stopped while sending event for task %s: %v",
-					reqID, signal.err(),
+					"SSE context canceled while sending event for task %s: %v",
+					reqID, ctx.Err(),
 				)
 				return // Stop processing.
 			}

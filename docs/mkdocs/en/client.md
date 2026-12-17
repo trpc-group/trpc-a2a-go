@@ -120,13 +120,12 @@ Message with a non-empty `messageId`, `ROLE_AGENT`, and a non-empty `parts` list
 without null entries; an empty, repeated, or malformed Message reports
 `ErrInvalidDirectMessage` while the decoded frames still reach the caller.
 `StreamEventError` retains a skipped frame error separately from the final
-outcome; a later Task round end can supersede it. While a callback is set, the
-reader can read ahead of a slow consumer within a total pending-event capacity
-budget of 1024 shared with the consumer channel (`WithChannelSize`). With the
-default channel size there is no extra internal queue; smaller channels are
-topped up to the budget. Once the budget is full, backpressure resumes and
-`CompletedAt` can depend on how quickly the consumer reads. The callback must
-be safe for concurrent use and return promptly.
+outcome; a later Task round end can supersede it. Observation does not change
+how a stream reads or delivers events: frames are handed to the consumer
+channel in order, and a slow consumer applies backpressure, which can delay
+when `CompletedAt` is recorded. A caller cancellation or an HTTP client timeout
+can likewise stop the stream before the round end is observed. The callback
+must be safe for concurrent use and return promptly.
 
 ## Task management
 
