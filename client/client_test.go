@@ -627,12 +627,12 @@ func TestA2AClient_JSONRPCUsesExactEndpointURL(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = client.doRequest(
-				context.Background(), jsonrpc.NewRequest(protocol.MethodTasksGet, "request-1"),
+				context.Background(), jsonrpc.NewRequest(protocol.MethodTasksGet, "request-1"), nil,
 			)
 			require.NoError(t, err)
 
 			streamResp, err := client.sendA2AStreamRequest(
-				context.Background(), "request-2", protocol.MethodMessageStream, []byte(`{}`),
+				context.Background(), "request-2", protocol.MethodMessageStream, []byte(`{}`), nil,
 			)
 			require.NoError(t, err)
 			require.NoError(t, streamResp.Body.Close())

@@ -161,6 +161,30 @@ events, err := c.ResubscribeTask(ctx, protocol.TaskIDParams{ID: taskID})
 
 终态任务不能订阅；已经结束的任务请用 `GetTasks` 读取快照。
 
+## 观测消息调用完成
+
+构建客户端时可传入 `client.WithCallCompletionCallback(recordCompletion)`，其中
+`recordCompletion` 的签名为 `func(context.Context, client.CallCompletion)`。
+JSON-RPC 和 HTTP+JSON 下，每次 `SendMessage` 或 `StreamMessage` 调用都会回调一次，
+包括未收到 HTTP 响应的失败（`HTTPStatus == 0`）。发现、任务查询和重订阅不计入，
+客户端本身不会推送指标。
+
+`CallCompletion` 提供 A2A 操作名、HTTP 状态、结果类型、最近的 Task 状态、错误、
+本地完成时间和耗时。Task 状态和 `Err` 需分开判断：HTTP 200 且 `Err == nil` 时，
+`FAILED` 仍是失败的任务，`SUBMITTED` 仍只是提交后的快照。可通过 `errors.Is` 判断
+context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessage`，
+通过 `errors.As` 读取 `*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
+
+Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道，并以该帧结束
+本轮观测：此后到达的帧仍会交给调用方，但不会修改已上报的结果。直接 Message
+流需要确认正常结束，并且只有恰好携带一条 Message，且具有非空 `messageId`、
+`ROLE_AGENT`、非空 `parts` 列表且不含 null 元素时，才算有效回复；空消息、重复消息或
+字段不合规的消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。被跳过的帧
+错误单独记录在 `StreamEventError`；若随后收到 Task 本轮结束状态，该帧错误不作为最终
+`Err`。观测不会改变流的读取和事件投递方式：帧按顺序交给消费者通道，消费过慢时
+仍会反压，可能推迟记录 `CompletedAt` 的时间；调用方取消或 HTTP 客户端超时也可能在
+本轮结束被观测到之前终止流。回调必须支持并发并尽快返回。
+
 ## 任务管理
 
 ```go

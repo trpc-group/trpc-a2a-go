@@ -98,6 +98,37 @@ events, _ := c.ResubscribeTask(ctx, protocol.TaskIDParams{ID: taskID})
 The three send modes are demonstrated together by the
 [examples/simple client](https://github.com/trpc-group/trpc-a2a-go/tree/v2/examples/simple).
 
+## Observing send completion
+
+Configure `client.WithCallCompletionCallback(recordCompletion)` when constructing
+the client, where `recordCompletion` is a `func(context.Context, client.CallCompletion)`.
+It reports once per `SendMessage` or `StreamMessage` call on either binding,
+including failures before a response (`HTTPStatus == 0`). Discovery, task
+queries, and resubscriptions are not counted. It does not export metrics itself.
+
+`CallCompletion` includes the A2A operation name, HTTP status, result kind,
+last Task state, error, local completion time, and elapsed duration. Interpret
+the Task state separately from `Err`: HTTP 200 and `Err == nil` do not make a
+`FAILED` Task or a `SUBMITTED` snapshot a completed Task. Use `errors.Is` for
+context errors, `client.ErrIncompleteStream` and `client.ErrInvalidDirectMessage`,
+and `errors.As` for `*client.JSONRPCError` and `net.Error` (including `Timeout()`).
+
+For a Task stream, completion is recorded when a terminal or interrupted state
+is decoded, before that frame is sent on the channel. That frame ends the
+observed round: frames that arrive afterwards are still delivered to the
+caller, but they do not revise the reported outcome. A direct Message stream
+must end cleanly, and it counts as a reply only when it carries exactly one
+Message with a non-empty `messageId`, `ROLE_AGENT`, and a non-empty `parts` list
+without null entries; an empty, repeated, or malformed Message reports
+`ErrInvalidDirectMessage` while the decoded frames still reach the caller.
+`StreamEventError` retains a skipped frame error separately from the final
+outcome; a later Task round end can supersede it. Observation does not change
+how a stream reads or delivers events: frames are handed to the consumer
+channel in order, and a slow consumer applies backpressure, which can delay
+when `CompletedAt` is recorded. A caller cancellation or an HTTP client timeout
+can likewise stop the stream before the round end is observed. The callback
+must be safe for concurrent use and return promptly.
+
 ## Task management
 
 ```go
