@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -80,7 +79,7 @@ func (c *A2AClient) startCall(ctx context.Context, operation string) *callObserv
 }
 
 func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *callObservation) (*http.Response, error) {
-	if call == nil || c.httpClient == nil {
+	if call == nil || c.httpClient == nil || req.Method != http.MethodPost {
 		return c.httpReqHandler.Handle(ctx, c.httpClient, req)
 	}
 	transport := c.httpClient.Transport
@@ -88,16 +87,17 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 		transport = http.DefaultTransport
 	}
 	observed := &sendPostTransport{next: transport}
-	if req.GetBody != nil {
+	if req.Body != nil {
 		req = req.WithContext(req.Context())
-		getBody := req.GetBody
 		req.Body = observed.wrapBody(req.Body)
-		req.GetBody = func() (io.ReadCloser, error) {
-			body, err := getBody()
-			if err != nil {
-				return nil, err
+		if getBody := req.GetBody; getBody != nil {
+			req.GetBody = func() (io.ReadCloser, error) {
+				body, err := getBody()
+				if err != nil {
+					return nil, err
+				}
+				return observed.wrapBody(body), nil
 			}
-			return observed.wrapBody(body), nil
 		}
 	}
 	client := *c.httpClient
@@ -178,37 +178,6 @@ func (o *callObservation) observeJSONRPCError(body []byte) {
 	}
 }
 
-// observeStreamSetupError records JSON-RPC errors sent with HTTP 200 in place
-// of SSE. Canceling the request also interrupts HTTP bodies whose Close waits
-// for an in-flight read.
-func (o *callObservation) observeStreamSetupError(resp *http.Response, cancel context.CancelFunc) {
-	if o == nil {
-		return
-	}
-	const maxBody = 64 * 1024
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" || resp.ContentLength > maxBody {
-		return
-	}
-	body := resp.Body
-	timer := time.AfterFunc(100*time.Millisecond, func() {
-		cancel()
-		_ = body.Close()
-	})
-	var response jsonrpc.RawResponse
-	decoder := json.NewDecoder(io.LimitReader(body, maxBody))
-	readErr := decoder.Decode(&response)
-	if timer.Stop() {
-		o.addError(streamContextError(o.ctx, responseRequestContext(resp)))
-		o.addError(readErr)
-	} else {
-		o.addError(o.ctx.Err())
-	}
-	if readErr == nil && response.JSONRPC == jsonrpc.Version && response.Error != nil {
-		o.addError(response.Error)
-	}
-}
-
 func (o *callObservation) finishUnary(response *protocol.MessageResult, err error) {
 	if response != nil {
 		switch result := response.Result.(type) {
@@ -217,8 +186,12 @@ func (o *callObservation) finishUnary(response *protocol.MessageResult, err erro
 			o.result.TaskState = result.Status.State
 		case *protocol.Message:
 			o.result.ResultKind = CallResultMessage
-			if !validDirectMessage(result) {
-				o.addError(ErrInvalidDirectMessage)
+			if err == nil && !validDirectMessage(result) {
+				err = ErrInvalidDirectMessage
+			}
+		default:
+			if err == nil {
+				err = errors.New("A2A SendMessage response is missing a message or task")
 			}
 		}
 	}
@@ -272,6 +245,24 @@ func taskRoundEnded(state protocol.TaskState) bool {
 	}
 }
 
+func (o *callObservation) streamReadError(ctx context.Context, err error, partialEvent bool) error {
+	if !o.pending() {
+		return nil
+	}
+	if err == io.EOF {
+		if partialEvent {
+			err = io.ErrUnexpectedEOF
+		} else {
+			err = nil
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		o.addError(err)
+		return ctxErr
+	}
+	return err
+}
+
 func (o *callObservation) finishStream(err error, roundEnded bool) {
 	if !o.pending() {
 		return
@@ -291,8 +282,16 @@ func (o *callObservation) finishStream(err error, roundEnded bool) {
 }
 
 func validDirectMessage(message *protocol.Message) bool {
-	// The legacy decoder already rejects null and unrecognized parts.
-	return message.MessageID != "" && message.Role == protocol.MessageRoleAgent && len(message.Parts) != 0
+	if message == nil || message.MessageID == "" ||
+		message.Role != protocol.MessageRoleAgent || len(message.Parts) == 0 {
+		return false
+	}
+	for _, part := range message.Parts {
+		if part == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *callObservation) finish(err error) {

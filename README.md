@@ -98,9 +98,10 @@ A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state, or a state waiting for input or authentication.
 A direct reply completes when the stream ends cleanly after one valid agent
 message. A later task round end can still complete a call with a skipped
-frame error in `StreamEventError`. When the event channel is smaller than
-the default capacity of 1024, the observer can use the difference to read
-ahead. Once the queues fill, normal backpressure applies. Callbacks must
+frame error in `StreamEventError`. Observation does not change how a stream
+reads or delivers events: frames are handed to the consumer channel in order,
+slow consumers apply backpressure, and a caller cancellation or HTTP client
+timeout can stop the stream before the round end is observed. Callbacks must
 be safe for concurrent use and return promptly.
 
 ## Examples

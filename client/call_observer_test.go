@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,59 +196,70 @@ func TestCallObserverSetupFailures(t *testing.T) {
 }
 
 func TestCallObserverJSONRPCStreamSetupError(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusForbidden} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			c, reports := newObservedClient(t, "http://unused.test", observedReply(status, "application/json; charset=utf-8",
-				io.NopCloser(strings.NewReader(rpcFailure))))
-			_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
-			require.Error(t, err)
-			got := takeCompletion(t, reports, "message/stream")
-			assert.Equal(t, status, got.HTTPStatus)
-			var rpc *JSONRPCError
-			require.ErrorAs(t, got.Err, &rpc)
-			assert.Equal(t, -32603, rpc.Code)
-			requireNoCompletion(t, reports)
-		})
-	}
+	t.Run("HTTP 200 application/json", func(t *testing.T) {
+		c, reports := newObservedClient(t, "http://unused.test", observedReply(http.StatusOK, "application/json; charset=utf-8",
+			io.NopCloser(strings.NewReader(rpcFailure))))
+		_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+		require.ErrorContains(t, err, "Content-Type")
+		got := takeCompletion(t, reports, "message/stream")
+		assert.Equal(t, http.StatusOK, got.HTTPStatus)
+		assert.ErrorContains(t, got.Err, "Content-Type")
+		var rpc *JSONRPCError
+		assert.False(t, errors.As(got.Err, &rpc), "setup failure must not read the non-SSE body")
+		requireNoCompletion(t, reports)
+	})
+	t.Run("HTTP 403 application/json", func(t *testing.T) {
+		c, reports := newObservedClient(t, "http://unused.test", observedReply(http.StatusForbidden, "application/json; charset=utf-8",
+			io.NopCloser(strings.NewReader(rpcFailure))))
+		_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+		require.Error(t, err)
+		got := takeCompletion(t, reports, "message/stream")
+		assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
+		var rpc *JSONRPCError
+		require.ErrorAs(t, got.Err, &rpc)
+		assert.Equal(t, -32603, rpc.Code)
+		requireNoCompletion(t, reports)
+	})
 }
 
-func TestCallObserverBoundsStreamSetupErrorInspection(t *testing.T) {
-	for _, sendError := range []bool{false, true} {
-		t.Run(fmt.Sprintf("sendError=%t", sendError), func(t *testing.T) {
-			remoteDone := make(chan struct{})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				defer close(remoteDone)
-				w.Header().Set("Content-Type", "application/json")
-				if sendError {
-					_, _ = io.WriteString(w, rpcFailure)
-				}
-				w.(http.Flusher).Flush()
-				<-r.Context().Done()
-			}))
-			t.Cleanup(srv.Close)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			c, reports := newObservedClient(t, srv.URL)
-			_, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
-			require.ErrorContains(t, err, "server did not respond with Content-Type")
-			got := takeCompletion(t, reports, "message/stream")
-			require.NoError(t, ctx.Err(), "stream setup must stop before the caller deadline")
-			assert.Equal(t, http.StatusOK, got.HTTPStatus)
-			var rpc *JSONRPCError
-			if sendError {
-				require.ErrorAs(t, got.Err, &rpc)
-			} else {
-				assert.False(t, errors.As(got.Err, &rpc))
-				assert.False(t, errors.Is(got.Err, context.Canceled))
-			}
-			select {
-			case <-remoteDone:
-			case <-ctx.Done():
-				t.Fatal("server did not observe stream setup cleanup")
-			}
-			requireNoCompletion(t, reports)
-		})
-	}
+type blockedSetupBody struct {
+	release   chan struct{}
+	closeOnce sync.Once
+	reads     atomic.Int32
+	closes    atomic.Int32
+}
+
+func newBlockedSetupBody() *blockedSetupBody {
+	return &blockedSetupBody{release: make(chan struct{})}
+}
+
+func (b *blockedSetupBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	<-b.release
+	return 0, io.EOF
+}
+
+func (b *blockedSetupBody) Close() error {
+	b.closes.Add(1)
+	b.closeOnce.Do(func() { close(b.release) })
+	return nil
+}
+
+func TestCallObserverStreamSetupFailureDoesNotReadBlockedBody(t *testing.T) {
+	body := newBlockedSetupBody()
+	c, reports := newObservedClient(t, "http://unused.test",
+		observedReply(http.StatusOK, "application/json", body))
+	start := time.Now()
+	_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorContains(t, err, "Content-Type")
+	assert.Less(t, time.Since(start), 200*time.Millisecond,
+		"setup failure must not wait for a background body read")
+	got := takeCompletion(t, reports, "message/stream")
+	assert.Equal(t, http.StatusOK, got.HTTPStatus)
+	assert.ErrorContains(t, got.Err, "Content-Type")
+	assert.Zero(t, body.reads.Load(), "setup failure must not start reading the error body")
+	assert.Equal(t, int32(1), body.closes.Load())
+	requireNoCompletion(t, reports)
 }
 
 func TestCallObserverLegacyStream(t *testing.T) {
@@ -314,18 +326,27 @@ func TestCallObserverBeforeSlowConsumer(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			frames := sseData(rpcResult(directReply))
+			release := make(chan struct{})
 			if task {
 				frames = statusFrame(protocol.TaskStateWorking, false) + statusFrame(protocol.TaskStateCompleted, true)
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = io.WriteString(w, frames)
+				w.(http.Flusher).Flush()
+				if task {
+					<-release
+				}
 			}))
-			t.Cleanup(srv.Close)
-			c, reports := newObservedClient(t, srv.URL, WithChannelSize(0), WithTimeout(time.Second))
+			t.Cleanup(func() {
+				cancel()
+				close(release)
+				srv.Close()
+			})
+			c, reports := newObservedClient(t, srv.URL, WithChannelSize(2), WithTimeout(time.Second))
 			events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
 			require.NoError(t, err)
-			assert.Zero(t, cap(events))
+			assert.Equal(t, 2, cap(events))
 			got := takeCompletion(t, reports, "message/stream")
 			require.NoError(t, got.Err)
 			received := drainObservedStream(t, events)
@@ -364,11 +385,13 @@ func TestCallObserverHTTPClientTimeout(t *testing.T) {
 	})
 
 	t.Run("stream with no consumer", func(t *testing.T) {
+		remoteCanceled := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, statusFrame(protocol.TaskStateWorking, false))
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
+			close(remoteCanceled)
 		}))
 		t.Cleanup(srv.Close)
 		c, reports := newObservedClient(t, srv.URL, WithTimeout(200*time.Millisecond), WithChannelSize(0))
@@ -376,13 +399,20 @@ func TestCallObserverHTTPClientTimeout(t *testing.T) {
 		defer cancel()
 		events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
 		require.NoError(t, err)
+		select {
+		case <-remoteCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not observe the HTTP client timeout")
+		}
+		frames := drainObservedStream(t, events)
+		require.Len(t, frames, 1, "decoded frame must still reach the caller")
 		got := takeCompletion(t, reports, "message/stream")
 		assert.Equal(t, http.StatusOK, got.HTTPStatus)
 		assert.Equal(t, protocol.TaskStateWorking, got.TaskState)
+		assert.Equal(t, protocol.TaskStateWorking, frames[0].Result.(*protocol.TaskStatusUpdateEvent).Status.State)
 		var timeout net.Error
 		require.ErrorAs(t, got.Err, &timeout)
 		assert.True(t, timeout.Timeout())
-		drainObservedStream(t, events)
 		requireNoCompletion(t, reports)
 	})
 }
@@ -590,5 +620,112 @@ func TestCallObserverConcurrentScopeAndWireFormat(t *testing.T) {
 	events, err = c.ResubscribeTask(ctx, protocol.TaskIDParams{ID: "task"})
 	require.NoError(t, err)
 	require.Len(t, drainObservedStream(t, events), 1)
+	requireNoCompletion(t, reports)
+}
+
+// A client timeout while the caller is not reading must not discard an event
+// the reader already decoded. Delivery keeps the existing backpressure: the
+// decoded frame stays pending until the consumer receives it, and the stream
+// then ends with the timeout error (or keeps the terminal report when the
+// callback already completed on a terminal frame).
+func TestStreamKeepsDecodedEventAfterClientTimeout(t *testing.T) {
+	const timeout = 120 * time.Millisecond
+	for _, observe := range []bool{false, true} {
+		for _, terminal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("observe=%t/terminal=%t", observe, terminal), func(t *testing.T) {
+				state := protocol.TaskStateWorking
+				if terminal {
+					state = protocol.TaskStateCompleted
+				}
+				remoteCanceled := make(chan struct{})
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, statusFrame(state, false))
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					close(remoteCanceled)
+				}))
+				t.Cleanup(srv.Close)
+
+				var c *A2AClient
+				var reports <-chan completionReport
+				var err error
+				if observe {
+					c, reports = newObservedClient(t, srv.URL, WithChannelSize(0), WithTimeout(timeout))
+				} else {
+					c, err = NewA2AClient(srv.URL, WithChannelSize(0), WithTimeout(timeout))
+					require.NoError(t, err)
+				}
+				events, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+				require.NoError(t, err)
+				// The caller neither reads nor cancels until the HTTP client
+				// timeout has fired.
+				select {
+				case <-remoteCanceled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("server did not observe the HTTP client timeout")
+				}
+				frames := drainObservedStream(t, events)
+				require.Len(t, frames, 1, "decoded frame must still reach the caller")
+				assert.Equal(t, state, frames[0].Result.(*protocol.TaskStatusUpdateEvent).Status.State)
+				if observe {
+					got := takeCompletion(t, reports, "message/stream")
+					assert.Equal(t, state, got.TaskState)
+					if terminal {
+						assert.NoError(t, got.Err)
+					} else {
+						var netErr net.Error
+						require.ErrorAs(t, got.Err, &netErr)
+						assert.True(t, netErr.Timeout())
+					}
+					requireNoCompletion(t, reports)
+				}
+			})
+		}
+	}
+}
+
+func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			if r.Header.Get("X-Auxiliary") != "" {
+				http.Redirect(w, r, "/aux-followed", http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		case "/aux-followed":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	handlerErr := errors.New("handler returns only an error")
+	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		aux.Header.Set("X-Auxiliary", "1")
+		resp, err = hc.Do(aux)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		return nil, handlerErr
+	})
+	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorIs(t, err, handlerErr)
+	got := takeCompletion(t, reports, "message/send")
+	assert.ErrorIs(t, got.Err, handlerErr)
+	assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
 	requireNoCompletion(t, reports)
 }

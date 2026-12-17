@@ -70,7 +70,7 @@ func NewA2AClient(agentURL string, opts ...Option) (*A2AClient, error) {
 		httpReqHandler: &httpRequestHandler{},
 		initialBufSize: 4096,
 		maxBufSize:     bufio.MaxScanTokenSize * 10,
-		channelSize:    defaultStreamChannelSize,
+		channelSize:    1024,
 	}
 	// Apply functional options.
 	for _, opt := range opts {
@@ -225,17 +225,6 @@ func (c *A2AClient) sendA2AStreamRequest(
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: failed to create http request: %w", err)
 	}
-	requestCtx := ctx
-	var cancelRequest context.CancelFunc
-	if call != nil {
-		requestCtx, cancelRequest = context.WithCancel(ctx)
-		req = req.WithContext(requestCtx)
-		defer func() {
-			if err != nil {
-				cancelRequest()
-			}
-		}()
-	}
 	// Set headers, including Accept for event stream.
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("Accept", "text/event-stream") // Crucial for SSE.
@@ -248,24 +237,19 @@ func (c *A2AClient) sendA2AStreamRequest(
 	}
 	log.Debugf("A2A Client Stream Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
 
-	resp, err := c.handleRequest(requestCtx, req, call)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: unexpected nil response")
 	}
-	var requestContext context.Context
-	if call != nil {
-		requestContext = responseRequestContext(resp)
-	}
-	resp.Body = newCancelStreamBody(ctx, requestContext, resp.Body, cancelRequest)
+	resp.Body = newCancelStreamBody(ctx, resp.Body)
 	// Check for non-success HTTP status codes.
 	// For SSE, a successful setup should result in 200 OK.
 	if resp.StatusCode != http.StatusOK {
 		// Read body for error details if possible.
 		bodyBytes, readErr := io.ReadAll(resp.Body)
-		call.addError(streamContextError(ctx, requestContext))
 		_ = resp.Body.Close()
 		call.addError(readErr)
 		call.observeJSONRPCError(bodyBytes)
@@ -279,7 +263,6 @@ func (c *A2AClient) sendA2AStreamRequest(
 	}
 	// Check if the response is actually an event stream.
 	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		call.observeStreamSetupError(resp, cancelRequest)
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: server did not respond with Content-Type 'text/event-stream', got %s",
@@ -300,79 +283,54 @@ func (c *A2AClient) processSSEStream(
 	eventsChan chan<- protocol.StreamingMessageEvent,
 	call *callObservation,
 ) {
-	var requestContext context.Context
-	var abort chan struct{}
-	output := eventsChan
-	if call != nil {
-		requestContext = responseRequestContext(resp)
-		if capacity := defaultStreamChannelSize - cap(eventsChan); capacity > 0 {
-			ahead := make(chan protocol.StreamingMessageEvent, capacity)
-			abort = make(chan struct{})
-			go deliverStreamEvents(ctx, abort, ahead, eventsChan)
-			output = ahead
-		}
-	}
-	defer close(output)
+	// Ensure resources are cleaned up when the goroutine exits.
 	defer resp.Body.Close()
+	defer close(eventsChan)
+	var streamErr error
+	if call != nil {
+		defer func() { call.finishStream(streamErr, false) }()
+	}
 
 	reader := sse.NewEventReader(resp.Body, sse.WithBuffer(make([]byte, c.initialBufSize), c.maxBufSize))
-	streamErr := readSSEStream(ctx, requestContext, reader, reqID, output, call)
-	call.finishStream(streamErr, false)
-	if abort != nil && streamTransportAborted(streamErr) {
-		close(abort)
-	}
-}
-
-func readSSEStream(
-	ctx context.Context,
-	requestContext context.Context,
-	reader *sse.EventReader,
-	reqID string,
-	eventsChan chan<- protocol.StreamingMessageEvent,
-	call *callObservation,
-) error {
-	var requestDone <-chan struct{}
-	if requestContext != nil {
-		requestDone = requestContext.Done()
-	}
 	log.Debugf("SSE Processor started for request %s", reqID)
 	for {
 		select {
 		case <-ctx.Done():
+			// Context canceled (e.g., timeout or manual cancellation by caller).
 			log.Debugf("SSE context canceled for request %s: %v", reqID, ctx.Err())
-			return ctx.Err()
-		case <-requestDone:
-			return streamContextError(ctx, requestContext)
+			streamErr = ctx.Err()
+			return
 		default:
 		}
 
 		eventBytes, eventType, err := reader.ReadEvent()
 		if err != nil {
-			if ctxErr := streamContextError(ctx, requestContext); ctxErr != nil {
-				log.Debugf("SSE canceled for request %s: %v", reqID, ctxErr)
-				return ctxErr
-			}
-			if err == io.EOF {
-				// A non-nil slice, even if empty, marks a truncated event.
-				if eventBytes != nil {
-					return io.ErrUnexpectedEOF
-				}
+			// ReadEvent returns a non-nil, empty slice with io.EOF for an
+			// unterminated data line, and nil for a clean end of stream.
+			streamErr = call.streamReadError(ctx, err, eventBytes != nil)
+			switch {
+			case err == io.EOF:
 				log.Debugf("SSE stream ended (EOF) for request %s", reqID)
-				return nil
-			}
-			if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "connection reset by peer") {
+			case errors.Is(err, context.Canceled), strings.Contains(err.Error(), "connection reset by peer"):
+				// Client disconnected normally
 				log.Debugf("Client disconnected from SSE stream for request %s", reqID)
-			} else {
+			default:
+				// Log unexpected errors (like network issues or parsing problems)
 				log.Errorf("Error reading SSE stream for request %s: %v", reqID, err)
 			}
-			return err
+			return // Stop processing on any error or EOF.
 		}
+		// Skip comments or events without data.
 		if len(eventBytes) == 0 {
 			continue
 		}
+		// Handle close event immediately before any other processing.
 		if eventType == protocol.EventClose {
-			log.Debugf("Received explicit '%s' event from server for request %s", eventType, reqID)
-			return streamContextError(ctx, requestContext)
+			log.Debugf(
+				"Received explicit '%s' event from server for request %s. Data: %s",
+				protocol.EventClose, reqID, string(eventBytes),
+			)
+			return // Exit immediately, do not process any more events
 		}
 
 		var jsonRPCResponse jsonrpc.RawResponse
@@ -381,7 +339,7 @@ func readSSEStream(
 			if jsonRPCResponse.Error != nil {
 				call.skipStreamEvent(jsonRPCResponse.Error)
 				log.Errorf("JSON-RPC error in SSE event for request %s: %v", reqID, jsonRPCResponse.Error)
-				continue
+				continue // Skip events with JSON-RPC errors
 			}
 			eventBytes = jsonRPCResponse.Result
 		}
@@ -395,12 +353,20 @@ func readSSEStream(
 
 		call.observeStreamEvent(event)
 		log.Debugf("Received event for task %s: %v", reqID, event)
+
+		// Send the deserialized event to the caller's channel.
+		// Use a select to avoid blocking if the caller isn't reading fast enough
+		// or if the context was canceled concurrently.
 		select {
 		case eventsChan <- event:
+			// Event sent successfully.
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-requestDone:
-			return streamContextError(ctx, requestContext)
+			streamErr = ctx.Err()
+			log.Debugf(
+				"SSE context canceled while sending event for task %s: %v",
+				reqID, ctx.Err(),
+			)
+			return // Stop processing.
 		}
 	}
 }
