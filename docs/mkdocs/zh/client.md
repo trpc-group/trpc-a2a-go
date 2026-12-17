@@ -175,7 +175,8 @@ JSON-RPC 和 HTTP+JSON 下，每次 `SendMessage` 或 `StreamMessage` 调用都�
 context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessage`，
 通过 `errors.As` 读取 `*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
 
-Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道。直接 Message
+Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道，并以该帧结束
+本轮观测：此后到达的帧仍会交给调用方，但不会修改已上报的结果。直接 Message
 流需要确认正常结束，并且只有恰好携带一条 Message，且具有非空 `messageId`、
 `ROLE_AGENT`、非空 `parts` 列表且不含 null 元素时，才算有效回复；空消息、重复消息或
 字段不合规的消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。被跳过的帧

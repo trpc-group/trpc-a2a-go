@@ -115,6 +115,65 @@ func TestCallObserverIgnoresAuxiliaryPOSTStatus(t *testing.T) {
 	}
 }
 
+// auxiliaryRedirectTransport answers the Send POST with a forbidden status,
+// the auxiliary POST with a temporary redirect, and the redirect target with a
+// service-unavailable response.
+func auxiliaryRedirectTransport() http.RoundTripper {
+	return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		switch req.URL.Path {
+		case "/aux":
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": {"/redirected"}},
+				Request:    req,
+				Body:       http.NoBody,
+			}, nil
+		case "/redirected":
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Request: req, Body: http.NoBody}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusForbidden, Request: req, Body: http.NoBody}, nil
+		}
+	})
+}
+
+func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
+	handlerErr := errors.New("handler gave up")
+	for _, binding := range bindings {
+		t.Run(binding, func(t *testing.T) {
+			handler := requestHandlerFunc(func(ctx context.Context, c *http.Client, req *http.Request) (*http.Response, error) {
+				resp, err := c.Do(req) //nolint:gosec // The test transport only answers the fixed example.test URLs.
+				if err != nil {
+					return nil, err
+				}
+				_ = resp.Body.Close()
+				aux, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test/aux", nil)
+				if err != nil {
+					return nil, err
+				}
+				auxResp, err := c.Do(aux) //nolint:gosec // The test transport only answers the fixed example.test URLs.
+				if err != nil {
+					return nil, err
+				}
+				_ = auxResp.Body.Close()
+				return nil, handlerErr
+			})
+			c, reports := observedClient(t, binding,
+				client.WithHTTPClient(&http.Client{Transport: auxiliaryRedirectTransport()}),
+				client.WithHTTPReqHandler(handler))
+			_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+			require.ErrorIs(t, err, handlerErr)
+			got := takeCompletion(t, reports, protocol.MethodMessageSend)
+			assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
+				"a redirected auxiliary POST must not replace the Send status")
+			assert.ErrorIs(t, got.Err, handlerErr)
+			assertNoCompletion(t, reports)
+		})
+	}
+}
+
 type legacyCancelTransport struct {
 	canceled chan struct{}
 	unblock  chan struct{}
@@ -378,6 +437,23 @@ func TestCallObserverRejectsInvalidDirectMessages(t *testing.T) {
 			require.Len(t, drainStream(t, events), 2)
 			got := takeCompletion(t, reports, protocol.MethodMessageStream)
 			assert.ErrorIs(t, got.Err, client.ErrInvalidDirectMessage)
+			assertNoCompletion(t, reports)
+		})
+		t.Run(binding+"/task frame then message", func(t *testing.T) {
+			// A Task round ends at its terminal frame. Frames that arrive
+			// afterwards are still delivered, but they do not revise the
+			// outcome already observed for the round.
+			frames := statusFrame(binding, protocol.TaskStateCompleted) +
+				sseFrame(boundResult(binding, messageResponse))
+			c, reports := observedClient(t, binding,
+				reply(http.StatusOK, protocol.MediaTypeEventStream, io.NopCloser(strings.NewReader(frames))))
+			events, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			require.NoError(t, err)
+			require.Len(t, drainStream(t, events), 2, "both frames still reach the caller")
+			got := takeCompletion(t, reports, protocol.MethodMessageStream)
+			assert.Equal(t, client.CallResultTask, got.ResultKind)
+			assert.Equal(t, protocol.TaskStateCompleted, got.TaskState)
+			assert.NoError(t, got.Err)
 			assertNoCompletion(t, reports)
 		})
 		t.Run(binding+"/valid message", func(t *testing.T) {

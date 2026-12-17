@@ -130,7 +130,13 @@ func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
 	if req.Method != http.MethodPost {
 		return false
 	}
-	return req.Response != nil || req.URL.String() == t.target
+	if req.Response == nil {
+		return req.URL.String() == t.target
+	}
+	// A redirect hop belongs to the Send POST only when its chain leads back
+	// to the target request. An auxiliary POST can be redirected too; its hop
+	// must not replace the Send status.
+	return req.Response.Request != nil && t.belongsToSend(req.Response.Request)
 }
 
 // CancelRequest keeps the pre-Go 1.7 cancellation path working. http.Client

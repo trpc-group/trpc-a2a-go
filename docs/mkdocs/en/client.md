@@ -114,7 +114,9 @@ context errors, `client.ErrIncompleteStream` and `client.ErrInvalidDirectMessage
 and `errors.As` for `*client.JSONRPCError` and `net.Error` (including `Timeout()`).
 
 For a Task stream, completion is recorded when a terminal or interrupted state
-is decoded, before that frame is sent on the channel. A direct Message stream
+is decoded, before that frame is sent on the channel. That frame ends the
+observed round: frames that arrive afterwards are still delivered to the
+caller, but they do not revise the reported outcome. A direct Message stream
 must end cleanly, and it counts as a reply only when it carries exactly one
 Message with a non-empty `messageId`, `ROLE_AGENT`, and a non-empty `parts` list
 without null entries; an empty, repeated, or malformed Message reports
