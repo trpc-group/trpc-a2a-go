@@ -94,6 +94,13 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 `errors.Is` for cancellation, `client.ErrIncompleteStream`, and
 `client.ErrInvalidDirectMessage`.
 
+A custom `HTTPReqHandler` that converts a non-2xx Send response into an error
+should return the Send response together with the error (`return response,
+err`), as returning only the error leaves `HTTPStatus` zero when the transport
+could not correlate the Send POST (for example, when `Request.GetBody` is nil).
+The response body may be closed before returning; the client also closes any
+response body returned with an error.
+
 A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state (including `unknown`), or a state waiting for
 input or authentication. A direct Message stream completes when the stream ends

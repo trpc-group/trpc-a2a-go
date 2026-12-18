@@ -20,6 +20,16 @@ type Option func(*A2AClient)
 
 // HTTPReqHandler is a custom HTTP request handler for a2a client.
 //
+// When the handler receives an HTTP response for the send request
+// (message/send or message/stream) and reports an error for its status, it
+// should return that response together with the error, as in
+// "return response, err". Call completion observation uses the returned
+// response status when the SDK cannot correlate the Send POST at the transport
+// layer. The response body may be closed before returning; the client also
+// closes any non-nil response body returned with an error. Returning a nil
+// response with an error leaves HTTPStatus zero when the transport could not
+// observe the Send POST.
+//
 // For streaming requests, the returned response body (including error responses)
 // must support Close being called concurrently with Read. Close must unblock a
 // pending Read so that request cancellation can finish. Handlers and middleware

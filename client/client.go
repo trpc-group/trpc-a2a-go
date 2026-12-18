@@ -239,6 +239,9 @@ func (c *A2AClient) sendA2AStreamRequest(
 
 	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -483,6 +486,9 @@ func (c *A2AClient) doRequest(
 	log.Debugf("A2A Client Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
 	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, fmt.Errorf("a2aClient.doRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {

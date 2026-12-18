@@ -1111,3 +1111,114 @@ func TestCallObserverBodyInspectionRespectsCancellation(t *testing.T) {
 	require.ErrorIs(t, got.Err, context.DeadlineExceeded)
 	requireNoCompletion(t, reports)
 }
+
+func TestCallObserverHandlerResponseStatusWithoutGetBody(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stream    bool
+		status    int
+		operation string
+	}{
+		{name: "unary 403", stream: false, status: http.StatusForbidden, operation: "message/send"},
+		{name: "stream 503", stream: true, status: http.StatusServiceUnavailable, operation: "message/stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			handler := httpReqHandlerFunc(func(_ context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+				req.GetBody = nil
+				resp, err := hc.Do(req)
+				if err != nil {
+					return nil, err
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					return resp, fmt.Errorf("A2A endpoint returned HTTP status %d", resp.StatusCode)
+				}
+				return resp, nil
+			})
+			c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+			var err error
+			if tc.stream {
+				_, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			} else {
+				_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
+			}
+			require.Error(t, err)
+			got := takeCompletion(t, reports, tc.operation)
+			assert.Equal(t, tc.status, got.HTTPStatus)
+			assert.ErrorContains(t, got.Err, fmt.Sprintf("HTTP status %d", tc.status))
+			requireNoCompletion(t, reports)
+		})
+	}
+}
+
+func TestCallObserverHandlerResponseStatusAfterRedirectWithoutGetBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			http.Redirect(w, r, "/followed", http.StatusFound)
+		case "/followed":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	handler := httpReqHandlerFunc(func(_ context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		req.GetBody = nil
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		return resp, fmt.Errorf("A2A endpoint returned HTTP status %d", resp.StatusCode)
+	})
+	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.Error(t, err)
+	got := takeCompletion(t, reports, "message/send")
+	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
+		"handler-returned response after a redirect must still provide the status")
+	requireNoCompletion(t, reports)
+}
+
+type countCloseBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (b *countCloseBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+func TestCallObserverClosesHandlerReturnedResponseBodyOnError(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := &countCloseBody{Reader: strings.NewReader("error body")}
+			handlerErr := errors.New("status error")
+			handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusBadGateway, Body: body}, handlerErr
+			})
+			c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
+			operation := "message/send"
+			var err error
+			if stream {
+				operation = "message/stream"
+				_, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			} else {
+				_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
+			}
+			require.ErrorIs(t, err, handlerErr)
+			got := takeCompletion(t, reports, operation)
+			assert.Equal(t, http.StatusBadGateway, got.HTTPStatus)
+			assert.Equal(t, int32(1), body.closes.Load(), "client must close the response body returned with an error")
+			requireNoCompletion(t, reports)
+		})
+	}
+}

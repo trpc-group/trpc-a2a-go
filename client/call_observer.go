@@ -95,11 +95,13 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
 	// Prefer the Send status correlated by the transport whenever a Send POST
 	// was attempted, so a handler's own auxiliary response cannot replace it.
-	// A handler that answers without using the wrapped client falls back to
-	// the response it returns.
+	// Otherwise use the response the handler returned. Custom handlers should
+	// return the Send response together with any status-derived error; this
+	// fallback also covers redirects, where the returned response may be the
+	// final GET hop rather than the original POST.
 	if status, ok := observed.statusCode(); ok {
 		call.result.HTTPStatus = status
-	} else if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
+	} else if resp != nil {
 		call.result.HTTPStatus = resp.StatusCode
 	}
 	return resp, err
