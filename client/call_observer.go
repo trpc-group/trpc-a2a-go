@@ -7,6 +7,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,7 +89,7 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	observed := &sendPostTransport{next: transport, target: req.URL.String()}
+	observed := &sendPostTransport{next: transport, target: req.URL.String(), method: call.result.Operation}
 	client := *c.httpClient
 	client.Transport = observed
 	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
@@ -107,15 +108,17 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 type sendPostTransport struct {
 	next   http.RoundTripper
 	target string
+	method string
 	status atomic.Value // int
 }
 
 func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	send := t.belongsToSend(req)
 	resp, err := t.next.RoundTrip(req)
 	if resp != nil && resp.Request == nil {
 		resp.Request = req
 	}
-	if t.belongsToSend(req) {
+	if send {
 		var status int
 		if resp != nil {
 			status = resp.StatusCode
@@ -126,16 +129,47 @@ func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 // belongsToSend reports whether req is the Send POST or a redirect hop the
-// http.Client created for it. Other requests a custom handler issues through
-// the same client, such as an auxiliary POST, are neither.
+// http.Client created for it. JSON-RPC methods share one endpoint URL, and a
+// custom handler can issue auxiliary requests through the same client, so the
+// request must carry the Send JSON-RPC method in its body as well as target
+// the Send URL through its redirect chain.
 func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
 	if req.Method != http.MethodPost {
 		return false
 	}
+	if !t.chainTargetsSend(req) {
+		return false
+	}
+	return t.requestMethodMatches(req)
+}
+
+func (t *sendPostTransport) chainTargetsSend(req *http.Request) bool {
 	if req.Response == nil {
 		return req.URL.String() == t.target
 	}
-	return req.Response.Request != nil && t.belongsToSend(req.Response.Request)
+	return req.Response.Request != nil && t.chainTargetsSend(req.Response.Request)
+}
+
+// requestMethodMatches inspects the JSON-RPC method in the request body and
+// restores the body for the underlying transport. Body-rewriting middleware
+// keeps the JSON content, so the method still identifies the Send request.
+func (t *sendPostTransport) requestMethodMatches(req *http.Request) bool {
+	if req.Body == nil || req.Body == http.NoBody {
+		return false
+	}
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	var envelope struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return false
+	}
+	return envelope.Method == t.method
 }
 
 func (t *sendPostTransport) statusCode() (int, bool) {

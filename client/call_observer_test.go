@@ -714,7 +714,7 @@ func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
 			return nil, err
 		}
 		_ = resp.Body.Close()
-		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
+		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -732,6 +732,50 @@ func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
 	got := takeCompletion(t, reports, "message/send")
 	assert.ErrorIs(t, got.Err, handlerErr)
 	assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverIgnoresSameURLAuxiliaryMethodStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"tasks/get"`) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/aux-followed", http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	handlerErr := errors.New("handler returns only an error")
+	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		auxBody := `{"jsonrpc":"2.0","id":"aux","method":"tasks/get","params":{"id":"task"}}`
+		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/", strings.NewReader(auxBody))
+		if err != nil {
+			return nil, err
+		}
+		aux.Header.Set("Content-Type", "application/json")
+		auxResp, err := hc.Do(aux)
+		if err != nil {
+			return nil, err
+		}
+		_ = auxResp.Body.Close()
+		return nil, handlerErr
+	})
+	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorIs(t, err, handlerErr)
+	got := takeCompletion(t, reports, "message/send")
+	assert.ErrorIs(t, got.Err, handlerErr)
+	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
+		"an auxiliary RPC method on the same URL must not replace the Send status")
 	requireNoCompletion(t, reports)
 }
 
