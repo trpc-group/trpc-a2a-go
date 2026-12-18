@@ -36,12 +36,13 @@ const (
 // A2AClient provides methods to interact with an A2A agent server.
 // It handles making HTTP requests and encoding/decoding JSON-RPC messages.
 type A2AClient struct {
-	baseURL        *url.URL            // Parsed base URL of the agent server.
-	httpClient     *http.Client        // Underlying HTTP client.
-	userAgent      string              // User-Agent header string.
-	authProvider   auth.ClientProvider // Authentication provider.
-	httpReqHandler HTTPReqHandler      // Custom HTTP request handler.
-	middlewares    []Middleware        // HTTP request middleware.
+	baseURL                *url.URL            // Parsed base URL of the agent server.
+	httpClient             *http.Client        // Underlying HTTP client.
+	userAgent              string              // User-Agent header string.
+	authProvider           auth.ClientProvider // Authentication provider.
+	httpReqHandler         HTTPReqHandler      // Custom HTTP request handler.
+	middlewares            []Middleware        // HTTP request middleware.
+	callCompletionCallback func(context.Context, CallCompletion)
 
 	maxBufSize     int
 	initialBufSize int
@@ -86,14 +87,22 @@ func (c *A2AClient) SendMessage(
 	ctx context.Context,
 	params protocol.SendMessageParams,
 	opts ...RequestOption,
-) (*protocol.MessageResult, error) {
+) (message *protocol.MessageResult, err error) {
+	call := c.startCall(ctx, protocol.MethodMessageSend)
+	if call != nil {
+		defer func() {
+			if message != nil || err != nil {
+				call.finishUnary(message, err)
+			}
+		}()
+	}
 	request := jsonrpc.NewRequest(protocol.MethodMessageSend, params.RPCID)
 	paramsBytes, err := json.Marshal(params)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.SendMessage: failed to marshal params: %w", err)
 	}
 	request.Params = paramsBytes
-	message, err := c.doRequestAndDecodeMessage(ctx, request, opts...)
+	message, err = c.doRequestAndDecodeMessage(ctx, request, call, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.SendMessage: %w", err)
 	}
@@ -148,41 +157,55 @@ func (c *A2AClient) ResubscribeTask(
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.ResubscribeTask: failed to marshal params: %w", err)
 	}
-	resp, err := c.sendA2AStreamRequest(ctx, params.RPCID, protocol.MethodTasksResubscribe, paramsBytes, opts...)
+	resp, err := c.sendA2AStreamRequest(ctx, params.RPCID, protocol.MethodTasksResubscribe, paramsBytes, nil, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.ResubscribeTask: failed to build stream request: %w", err)
 	}
 	// Create the channel to send events back to the caller.
 	eventsChan := make(chan protocol.StreamingMessageEvent, c.channelSize) // Buffered channel.
 	// Start a goroutine to read from the SSE stream.
-	go c.processSSEStream(ctx, resp, params.ID, eventsChan)
+	go c.processSSEStream(ctx, resp, params.ID, eventsChan, nil)
 	return eventsChan, nil
 }
 
-// StreamMessage sends a message using message/streamSubscribe and returns a channel for receiving SSE events.
+// StreamMessage sends a message using message/stream and returns a channel for receiving SSE events.
 // It handles setting up the SSE connection and parsing events.
 // The returned channel will be closed when the stream ends (task completion, error, or context cancellation).
 func (c *A2AClient) StreamMessage(
 	ctx context.Context,
 	params protocol.SendMessageParams,
 	opts ...RequestOption,
-) (<-chan protocol.StreamingMessageEvent, error) {
+) (_ <-chan protocol.StreamingMessageEvent, err error) {
+	call := c.startCall(ctx, protocol.MethodMessageStream)
+	if call != nil {
+		defer func() {
+			if err != nil {
+				call.finish(snapshotError(err))
+			}
+		}()
+	}
 	// Create the JSON-RPC request.
 	paramsBytes, err := json.Marshal(params)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.StreamMessage: failed to marshal params: %w", err)
 	}
-	resp, err := c.sendA2AStreamRequest(ctx, params.RPCID, protocol.MethodMessageStream, paramsBytes, opts...)
+	resp, err := c.sendA2AStreamRequest(ctx, params.RPCID, protocol.MethodMessageStream, paramsBytes, call, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.StreamMessage: failed to build stream request: %w", err)
 	}
 	eventsChan := make(chan protocol.StreamingMessageEvent, c.channelSize) // Buffered channel.
 	// Start a goroutine to read from the SSE stream.
-	go c.processSSEStream(ctx, resp, params.RPCID, eventsChan)
+	go c.processSSEStream(ctx, resp, params.RPCID, eventsChan, call)
 	return eventsChan, nil
 }
 
-func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string, paramsBytes []byte, opts ...RequestOption) (*http.Response, error) {
+func (c *A2AClient) sendA2AStreamRequest(
+	ctx context.Context,
+	id, method string,
+	paramsBytes []byte,
+	call *callObservation,
+	opts ...RequestOption,
+) (_ *http.Response, err error) {
 	// Apply request options
 	cfg := &requestConfig{}
 	for _, opt := range opts {
@@ -214,8 +237,11 @@ func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string,
 	}
 	log.Debugf("A2A Client Stream Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
 
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -226,8 +252,10 @@ func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string,
 	// For SSE, a successful setup should result in 200 OK.
 	if resp.StatusCode != http.StatusOK {
 		// Read body for error details if possible.
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		bodyBytes, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		call.addError(readErr)
+		call.observeJSONRPCError(bodyBytes)
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: read error response: %w", err)
 		}
@@ -238,7 +266,7 @@ func (c *A2AClient) sendA2AStreamRequest(ctx context.Context, id, method string,
 	}
 	// Check if the response is actually an event stream.
 	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: server did not respond with Content-Type 'text/event-stream', got %s",
 			resp.Header.Get("Content-Type"),
@@ -256,10 +284,17 @@ func (c *A2AClient) processSSEStream(
 	resp *http.Response,
 	reqID string,
 	eventsChan chan<- protocol.StreamingMessageEvent,
+	call *callObservation,
 ) {
-	// Ensure resources are cleaned up when the goroutine exits.
+	// Ensure resources are cleaned up when the goroutine exits. Defers run in
+	// reverse order: finish the observation, close the response body, then
+	// close the caller's event channel.
 	defer close(eventsChan)
 	defer resp.Body.Close()
+	var streamErr error
+	if call != nil {
+		defer func() { call.finishStream(streamErr, false) }()
+	}
 
 	reader := sse.NewEventReader(resp.Body, sse.WithBuffer(make([]byte, c.initialBufSize), c.maxBufSize))
 	log.Debugf("SSE Processor started for request %s", reqID)
@@ -268,76 +303,75 @@ func (c *A2AClient) processSSEStream(
 		case <-ctx.Done():
 			// Context canceled (e.g., timeout or manual cancellation by caller).
 			log.Debugf("SSE context canceled for request %s: %v", reqID, ctx.Err())
+			streamErr = ctx.Err()
 			return
 		default:
-			// Read the next event from the stream.
-			eventBytes, eventType, err := reader.ReadEvent()
-			if err != nil {
-				if ctx.Err() != nil {
-					log.Debugf("SSE canceled for request %s: %v", reqID, ctx.Err())
-				} else if err == io.EOF {
-					log.Debugf("SSE stream ended cleanly (EOF) for request %s", reqID)
-				} else if errors.Is(err, context.Canceled) ||
-					strings.Contains(err.Error(), "connection reset by peer") {
-					// Client disconnected normally
-					log.Debugf("Client disconnected from SSE stream for request %s", reqID)
-				} else {
-					// Log unexpected errors (like network issues or parsing problems)
-					log.Errorf("Error reading SSE stream for request %s: %v", reqID, err)
-				}
-				return // Stop processing on any error or EOF.
-			}
-			// Skip comments or events without data.
-			if len(eventBytes) == 0 {
-				continue
-			}
-			// Handle close event immediately before any other processing.
-			if eventType == protocol.EventClose {
-				log.Debugf(
-					"Received explicit '%s' event from server for request %s. Data: %s",
-					protocol.EventClose, reqID, string(eventBytes),
-				)
-				return // Exit immediately, do not process any more events
-			}
+		}
 
-			// First, try to unmarshal as a JSON-RPC response
-			var jsonRPCResponse jsonrpc.RawResponse
-			jsonRPCErr := json.Unmarshal(eventBytes, &jsonRPCResponse)
-
-			// If this is a valid JSON-RPC response, extract the result for further processing
-			if jsonRPCErr == nil && jsonRPCResponse.JSONRPC == jsonrpc.Version {
-				log.Debugf("Received JSON-RPC wrapped event for request %s. Type: %s", reqID, eventType)
-				// Check for errors in the JSON-RPC response
-				if jsonRPCResponse.Error != nil {
-					log.Errorf("JSON-RPC error in SSE event for request %s: %v", reqID, jsonRPCResponse.Error)
-					continue // Skip events with JSON-RPC errors
-				}
-				// Use the result field directly for further processing
-				eventBytes = jsonRPCResponse.Result
+		eventBytes, eventType, err := reader.ReadEvent()
+		if err != nil {
+			// ReadEvent returns a non-nil, empty slice with io.EOF for an
+			// unterminated data line, and nil for a clean end of stream.
+			streamErr = call.streamReadError(ctx, err, eventBytes != nil)
+			switch {
+			case err == io.EOF:
+				log.Debugf("SSE stream ended (EOF) for request %s", reqID)
+			case errors.Is(err, context.Canceled), strings.Contains(err.Error(), "connection reset by peer"):
+				// Client disconnected normally
+				log.Debugf("Client disconnected from SSE stream for request %s", reqID)
+			default:
+				// Log unexpected errors (like network issues or parsing problems)
+				log.Errorf("Error reading SSE stream for request %s: %v", reqID, err)
 			}
+			return // Stop processing on any error or EOF.
+		}
+		// Skip comments or events without data.
+		if len(eventBytes) == 0 {
+			continue
+		}
+		// Handle close event immediately before any other processing.
+		if eventType == protocol.EventClose {
+			log.Debugf(
+				"Received explicit '%s' event from server for request %s. Data: %s",
+				protocol.EventClose, reqID, string(eventBytes),
+			)
+			return // Exit immediately, do not process any more events
+		}
 
-			// Deserialize the event data based on the event type from SSE.
-			event, err := unmarshalSSEEvent(eventBytes, eventType)
-			if err != nil {
-				log.Errorf("Error unmarshaling event for request:%s data:%s, error:%v", reqID, string(eventBytes), err)
-				continue
+		var jsonRPCResponse jsonrpc.RawResponse
+		if err := json.Unmarshal(eventBytes, &jsonRPCResponse); err == nil && jsonRPCResponse.JSONRPC == jsonrpc.Version {
+			log.Debugf("Received JSON-RPC wrapped event for request %s. Type: %s", reqID, eventType)
+			if jsonRPCResponse.Error != nil {
+				call.skipStreamEvent(jsonRPCResponse.Error)
+				log.Errorf("JSON-RPC error in SSE event for request %s: %v", reqID, jsonRPCResponse.Error)
+				continue // Skip events with JSON-RPC errors
 			}
+			eventBytes = jsonRPCResponse.Result
+		}
 
-			log.Debugf("Received event for task %s: %v", reqID, event)
+		event, err := unmarshalSSEEvent(eventBytes, eventType)
+		if err != nil {
+			call.skipStreamEvent(err)
+			log.Errorf("Error unmarshaling event for request:%s data:%s, error:%v", reqID, string(eventBytes), err)
+			continue
+		}
 
-			// Send the deserialized event to the caller's channel.
-			// Use a select to avoid blocking if the caller isn't reading fast enough
-			// or if the context was canceled concurrently.
-			select {
-			case eventsChan <- event:
-				// Event sent successfully.
-			case <-ctx.Done():
-				log.Debugf(
-					"SSE context canceled while sending event for task %s: %v",
-					reqID, ctx.Err(),
-				)
-				return // Stop processing.
-			}
+		call.observeStreamEvent(event)
+		log.Debugf("Received event for task %s: %v", reqID, event)
+
+		// Send the deserialized event to the caller's channel.
+		// Use a select to avoid blocking if the caller isn't reading fast enough
+		// or if the context was canceled concurrently.
+		select {
+		case eventsChan <- event:
+			// Event sent successfully.
+		case <-ctx.Done():
+			streamErr = ctx.Err()
+			log.Debugf(
+				"SSE context canceled while sending event for task %s: %v",
+				reqID, ctx.Err(),
+			)
+			return // Stop processing.
 		}
 	}
 }
@@ -356,7 +390,7 @@ func (c *A2AClient) doRequestAndDecodeTask(
 	opts ...RequestOption,
 ) (*protocol.Task, error) {
 	// Perform the HTTP request and basic JSON unmarshaling into fullResponse.
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, err // Error is already contextualized by doRequest.
 	}
@@ -383,9 +417,10 @@ func (c *A2AClient) doRequestAndDecodeTask(
 func (c *A2AClient) doRequestAndDecodeMessage(
 	ctx context.Context,
 	request *jsonrpc.Request,
+	call *callObservation,
 	opts ...RequestOption,
 ) (*protocol.MessageResult, error) {
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, call, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +444,12 @@ func (c *A2AClient) doRequestAndDecodeMessage(
 // checking the HTTP status, and decoding the base JSON response structure.
 // It does NOT specifically handle the 'result' or 'error' fields, leaving that
 // to the caller or doRequestAndDecodeResult.
-func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opts ...RequestOption) (*jsonrpc.RawResponse, error) {
+func (c *A2AClient) doRequest(
+	ctx context.Context,
+	request *jsonrpc.Request,
+	call *callObservation,
+	opts ...RequestOption,
+) (*jsonrpc.RawResponse, error) {
 	// Apply request options
 	cfg := &requestConfig{}
 	for _, opt := range opts {
@@ -444,8 +484,11 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 		req.Header.Set(key, value)
 	}
 	log.Debugf("A2A Client Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
-	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, fmt.Errorf("a2aClient.doRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -456,6 +499,7 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 	// Read the body first for potential error reporting.
 	respBodyBytes, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
+		call.addError(readErr)
 		log.Warnf(
 			"Warning: a2aClient.doRequest: failed to read response body (status %d): %v",
 			resp.StatusCode, readErr,
@@ -465,6 +509,7 @@ func (c *A2AClient) doRequest(ctx context.Context, request *jsonrpc.Request, opt
 	log.Debugf("A2A Client Response <- Status: %d, ID: %v", resp.StatusCode, request.ID)
 	// Check for non-success HTTP status codes. This is separate from JSON-RPC errors.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		call.observeJSONRPCError(respBodyBytes)
 		return nil, fmt.Errorf(
 			"a2aClient.doRequest: unexpected http status %d: %s",
 			resp.StatusCode, string(respBodyBytes),
@@ -497,7 +542,7 @@ func (c *A2AClient) SetPushNotification(
 	request.Params = paramsBytes
 
 	// Perform the HTTP request and basic JSON unmarshaling
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.SetPushNotification: %w", err)
 	}
@@ -538,7 +583,7 @@ func (c *A2AClient) GetPushNotification(
 	request.Params = paramsBytes
 
 	// Perform the HTTP request and basic JSON unmarshaling
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.GetPushNotification: %w", err)
 	}
@@ -689,7 +734,7 @@ func (c *A2AClient) getAgentCardFromURL(
 // GetAuthenticatedExtendedCard retrieves the extended agent card for authenticated users.
 func (c *A2AClient) GetAuthenticatedExtendedCard(ctx context.Context, opts ...RequestOption) (*server.AgentCard, error) {
 	request := jsonrpc.NewRequest(protocol.MethodAgentAuthenticatedExtendedCard, "")
-	fullResponse, err := c.doRequest(ctx, request, opts...)
+	fullResponse, err := c.doRequest(ctx, request, nil, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("a2aClient.GetExtendedCard: %w", err)
 	}

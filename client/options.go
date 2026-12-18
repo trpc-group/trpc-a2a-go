@@ -20,6 +20,16 @@ type Option func(*A2AClient)
 
 // HTTPReqHandler is a custom HTTP request handler for a2a client.
 //
+// When the handler receives an HTTP response for the send request
+// (message/send or message/stream) and reports an error for its status, it
+// should return that response together with the error, as in
+// "return response, err". Call completion observation uses the returned
+// response status when the SDK cannot correlate the Send POST at the transport
+// layer. The response body may be closed before returning; the client also
+// closes any non-nil response body returned with an error. Returning a nil
+// response with an error leaves HTTPStatus zero when the transport could not
+// observe the Send POST.
+//
 // For streaming requests, the returned response body (including error responses)
 // must support Close being called concurrently with Read. Close must unblock a
 // pending Read so that request cancellation can finish. Handlers and middleware
@@ -166,6 +176,21 @@ func WithHTTPReqHandler(handler HTTPReqHandler) Option {
 func WithMiddleware(middlewares ...Middleware) Option {
 	return func(c *A2AClient) {
 		c.middlewares = append(c.middlewares, middlewares...)
+	}
+}
+
+// WithCallCompletionCallback reports one observation per SendMessage or
+// StreamMessage call. A nil callback disables observation (the default).
+//
+// The callback runs inline in the caller for unary calls and stream setup
+// failures, or in the SSE reader for established streams. The reader reports
+// a Task round end before handing the corresponding event to the caller.
+// The callback must be safe for concurrent use and return promptly without
+// waiting for stream events. Agent Card lookup, task operations, and
+// resubscription do not generate observations.
+func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
+	return func(c *A2AClient) {
+		c.callCompletionCallback = callback
 	}
 }
 
