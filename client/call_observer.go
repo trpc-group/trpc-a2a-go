@@ -110,6 +110,10 @@ type sendPostTransport struct {
 	target string
 	method string
 	status atomic.Value // int
+	// verified records Send requests whose JSON-RPC method was checked from
+	// a replayable body copy. Redirect hops use this to avoid reading their
+	// live body, which may not retain GetBody on older Go versions.
+	verified sync.Map // *http.Request -> struct{}
 }
 
 func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -134,13 +138,30 @@ func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error)
 // request must carry the Send JSON-RPC method in its body as well as target
 // the Send URL through its redirect chain.
 func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
-	if req.Method != http.MethodPost {
+	if req.Method != http.MethodPost || !t.chainTargetsSend(req) {
 		return false
 	}
-	if !t.chainTargetsSend(req) {
+	if req.Response != nil {
+		return t.isVerifiedRedirect(req)
+	}
+	if !t.requestMethodMatches(req) {
 		return false
 	}
-	return t.requestMethodMatches(req)
+	t.verified.Store(req, struct{}{})
+	return true
+}
+
+func (t *sendPostTransport) isVerifiedRedirect(req *http.Request) bool {
+	for previous := req.Response.Request; previous != nil; {
+		if _, ok := t.verified.Load(previous); ok {
+			return true
+		}
+		if previous.Response == nil {
+			return false
+		}
+		previous = previous.Response.Request
+	}
+	return false
 }
 
 func (t *sendPostTransport) chainTargetsSend(req *http.Request) bool {

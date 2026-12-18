@@ -550,6 +550,54 @@ func TestCallObserverTracksLastSendPOST(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestSendPostTransportMatchesRedirectWithoutGetBody(t *testing.T) {
+	const target = "http://example.test/"
+	initialReq, err := http.NewRequest(http.MethodPost, target,
+		strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"message/send","params":{}}`))
+	require.NoError(t, err)
+	initialResp := &http.Response{
+		StatusCode: http.StatusTemporaryRedirect,
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	var calls int
+	observed := &sendPostTransport{
+		next: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return initialResp, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}),
+		target: target,
+		method: protocol.MethodMessageSend,
+	}
+
+	resp, err := observed.RoundTrip(initialReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+
+	redirectReq, err := http.NewRequest(http.MethodPost, "http://example.test/followed", nil)
+	require.NoError(t, err)
+	redirectReq.Response = initialResp
+	redirectReq.GetBody = nil
+
+	resp, err = observed.RoundTrip(redirectReq)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	status, ok := observed.statusCode()
+	require.True(t, ok)
+	assert.Equal(t, http.StatusForbidden, status)
+}
+
 func TestCallObserverConcurrentScopeAndWireFormat(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Empty(t, r.Header.Get("A2A-Version"))
