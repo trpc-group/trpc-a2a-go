@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,9 +279,11 @@ func TestCallObserverLegacyStream(t *testing.T) {
 	}{
 		{name: "direct message", frames: message, count: 1, kind: CallResultMessage},
 		{name: "plain legacy frame and explicit close", frames: sseData(directReply) + "event: close\ndata: done\n\n", count: 1, kind: CallResultMessage},
-		{name: "duplicate message", frames: message + message, count: 2, kind: CallResultMessage, err: ErrInvalidDirectMessage},
+		{name: "streamed messages", frames: message + message, count: 2, kind: CallResultMessage},
+		{name: "metadata-only message", frames: sseData(rpcResult(`{"kind":"message","messageId":"reply","role":"agent","metadata":{"stateDelta":{}}}`)), count: 1, kind: CallResultMessage},
 		{name: "empty message", frames: sseData(`{"kind":"message"}`), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
-		{name: "mixed direct and task", frames: message + done, count: 2, kind: CallResultTask, state: protocol.TaskStateCompleted, err: ErrInvalidDirectMessage},
+		{name: "mixed direct and task", frames: message + done, count: 2, kind: CallResultTask, state: protocol.TaskStateCompleted},
+		{name: "streaming messages in task round", frames: statusFrame(protocol.TaskStateSubmitted, false) + message + message + statusFrame(protocol.TaskStateCompleted, false), count: 4, kind: CallResultTask, state: protocol.TaskStateCompleted},
 		{name: "empty", err: ErrIncompleteStream},
 		{name: "unfinished task", frames: working, count: 1, kind: CallResultTask, state: protocol.TaskStateWorking, err: ErrIncompleteStream},
 		{name: "truncated empty data", frames: message + "data:", count: 1, kind: CallResultMessage, err: io.ErrUnexpectedEOF},
@@ -290,7 +293,9 @@ func TestCallObserverLegacyStream(t *testing.T) {
 		{name: "input required", frames: statusFrame(protocol.TaskStateInputRequired, false), count: 1, kind: CallResultTask, state: protocol.TaskStateInputRequired},
 		{name: "auth required", frames: statusFrame(protocol.TaskStateAuthRequired, false), count: 1, kind: CallResultTask, state: protocol.TaskStateAuthRequired},
 		{name: "rejected task", frames: statusFrame(protocol.TaskStateRejected, false), count: 1, kind: CallResultTask, state: protocol.TaskStateRejected},
+		{name: "unknown status update", frames: statusFrame(protocol.TaskStateUnknown, false), count: 1, kind: CallResultTask, state: protocol.TaskStateUnknown},
 		{name: "complete task snapshot", frames: sseData(rpcResult(`{"kind":"task","status":{"state":"completed"}}`)), count: 1, kind: CallResultTask, state: protocol.TaskStateCompleted},
+		{name: "unknown task snapshot", frames: sseData(rpcResult(`{"kind":"task","status":{"state":"unknown"}}`)), count: 1, kind: CallResultTask, state: protocol.TaskStateUnknown},
 		{name: "last artifact only", frames: sseData(`{"kind":"artifact-update","artifact":{},"lastChunk":true}`), count: 1, kind: CallResultTask, err: ErrIncompleteStream},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -727,5 +732,91 @@ func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
 	got := takeCompletion(t, reports, "message/send")
 	assert.ErrorIs(t, got.Err, handlerErr)
 	assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverUsesTrackedSendStatusOverAuxiliaryResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Auxiliary") != "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/aux", nil)
+		if err != nil {
+			return nil, err
+		}
+		aux.Header.Set("X-Auxiliary", "1")
+		return hc.Do(aux)
+	})
+	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.Error(t, err)
+	got := takeCompletion(t, reports, "message/send")
+	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
+		"an auxiliary POST response must not replace the tracked Send status")
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverTracksSendStatusThroughBodyRewritingMiddleware(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	requestErr := errors.New("non-2xx response")
+	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("%w: %d", requestErr, resp.StatusCode)
+		}
+		return resp, nil
+	})
+	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
+		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+			if _, err := httputil.DumpRequestOut(req, true); err != nil {
+				return nil, err
+			}
+			return next.Handle(ctx, hc, req)
+		})
+	})
+	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler), WithMiddleware(middleware))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorIs(t, err, requestErr)
+	got := takeCompletion(t, reports, "message/send")
+	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
+		"replacing the request body in middleware must not lose the Send status")
+	assert.ErrorIs(t, got.Err, requestErr)
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverSnapshotsJSONRPCError(t *testing.T) {
+	c, reports := newObservedClient(t, "http://unused.test",
+		observedReply(http.StatusOK, "application/json", io.NopCloser(strings.NewReader(rpcFailure))))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	var callerErr *JSONRPCError
+	require.ErrorAs(t, err, &callerErr)
+	got := takeCompletion(t, reports, "message/send")
+	var reportErr *JSONRPCError
+	require.ErrorAs(t, got.Err, &reportErr)
+	require.NotSame(t, callerErr, reportErr)
+	reportErr.Code = 1234
+	reportErr.Data = "redacted"
+	var still *JSONRPCError
+	require.ErrorAs(t, err, &still)
+	assert.Equal(t, -32603, still.Code)
+	assert.Nil(t, still.Data)
 	requireNoCompletion(t, reports)
 }

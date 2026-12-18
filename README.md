@@ -95,14 +95,17 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 `client.ErrInvalidDirectMessage`.
 
 A v0.2.x task stream is reported when the client decodes a status update with
-`final: true`, a terminal state, or a state waiting for input or authentication.
-A direct reply completes when the stream ends cleanly after one valid agent
-message. A later task round end can still complete a call with a skipped
-frame error in `StreamEventError`. Observation does not change how a stream
-reads or delivers events: frames are handed to the consumer channel in order,
-slow consumers apply backpressure, and a caller cancellation or HTTP client
-timeout can stop the stream before the round end is observed. Callbacks must
-be safe for concurrent use and return promptly.
+`final: true`, a terminal state (including `unknown`), or a state waiting for
+input or authentication. A direct Message stream completes when the stream ends
+cleanly after one or more agent messages; message parts may be empty for
+metadata-only messages. Message frames that arrive alongside Task events, such
+as streamed chunks, do not invalidate the Task result. A later task round end
+can still complete a call with a skipped frame error in `StreamEventError`.
+Observation does not change how a stream reads or delivers events: frames are
+handed to the consumer channel in order, slow consumers apply backpressure, and
+a caller cancellation or HTTP client timeout can stop the stream before the
+round end is observed. Callbacks must be safe for concurrent use and return
+promptly.
 
 ## Examples
 

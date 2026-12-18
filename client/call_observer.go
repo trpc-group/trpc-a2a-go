@@ -36,8 +36,8 @@ const (
 var ErrIncompleteStream = errors.New("A2A stream ended before a message or task round end")
 
 // ErrInvalidDirectMessage indicates that a direct reply was missing required
-// Message fields or shared its stream with another result.
-var ErrInvalidDirectMessage = errors.New("A2A response is not one valid direct message")
+// Message fields.
+var ErrInvalidDirectMessage = errors.New("A2A response is not a valid direct message")
 
 // JSONRPCError is an error response from the JSON-RPC binding. Use errors.As
 // to inspect its Code, Message, or Data.
@@ -59,11 +59,13 @@ type CallCompletion struct {
 }
 
 type callObservation struct {
-	ctx           context.Context
-	callback      func(context.Context, CallCompletion)
-	started       time.Time
-	result        CallCompletion
-	invalidDirect bool
+	ctx            context.Context
+	callback       func(context.Context, CallCompletion)
+	started        time.Time
+	result         CallCompletion
+	sawTask        bool // A Task, status update, or artifact frame was decoded.
+	messages       int  // Direct Message frames decoded.
+	invalidMessage bool // At least one Message frame was missing required fields.
 }
 
 func (c *A2AClient) startCall(ctx context.Context, operation string) *callObservation {
@@ -86,54 +88,34 @@ func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	observed := &sendPostTransport{next: transport}
-	if req.Body != nil {
-		req = req.WithContext(req.Context())
-		req.Body = observed.wrapBody(req.Body)
-		if getBody := req.GetBody; getBody != nil {
-			req.GetBody = func() (io.ReadCloser, error) {
-				body, err := getBody()
-				if err != nil {
-					return nil, err
-				}
-				return observed.wrapBody(body), nil
-			}
-		}
-	}
+	observed := &sendPostTransport{next: transport, target: req.URL.String()}
 	client := *c.httpClient
 	client.Transport = observed
 	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
-	if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
+	// Prefer the Send status correlated by the transport whenever a Send POST
+	// was attempted, so a handler's own auxiliary response cannot replace it.
+	// A handler that answers without using the wrapped client falls back to
+	// the response it returns.
+	if status, ok := observed.statusCode(); ok {
+		call.result.HTTPStatus = status
+	} else if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
 		call.result.HTTPStatus = resp.StatusCode
-	} else {
-		call.result.HTTPStatus = observed.statusCode()
 	}
 	return resp, err
 }
 
-// The request body survives req.Clone, even with a replacement context.
-// GetBody marks replayed POSTs as well, including a 307 or 308 redirect.
-type sendPostBody struct {
-	io.ReadCloser
-	owner *sendPostTransport
-}
-
 type sendPostTransport struct {
 	next   http.RoundTripper
+	target string
 	status atomic.Value // int
 }
 
-func (t *sendPostTransport) wrapBody(body io.ReadCloser) io.ReadCloser {
-	return &sendPostBody{ReadCloser: body, owner: t}
-}
-
 func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	body, _ := req.Body.(*sendPostBody)
 	resp, err := t.next.RoundTrip(req)
 	if resp != nil && resp.Request == nil {
 		resp.Request = req
 	}
-	if req.Method == http.MethodPost && body != nil && body.owner == t {
+	if t.belongsToSend(req) {
 		var status int
 		if resp != nil {
 			status = resp.StatusCode
@@ -143,9 +125,22 @@ func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return resp, err
 }
 
-func (t *sendPostTransport) statusCode() int {
-	status, _ := t.status.Load().(int)
-	return status
+// belongsToSend reports whether req is the Send POST or a redirect hop the
+// http.Client created for it. Other requests a custom handler issues through
+// the same client, such as an auxiliary POST, are neither.
+func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
+	if req.Method != http.MethodPost {
+		return false
+	}
+	if req.Response == nil {
+		return req.URL.String() == t.target
+	}
+	return req.Response.Request != nil && t.belongsToSend(req.Response.Request)
+}
+
+func (t *sendPostTransport) statusCode() (int, bool) {
+	status, ok := t.status.Load().(int)
+	return status, ok
 }
 
 // CancelRequest preserves http.Client.Timeout for legacy custom transports.
@@ -172,6 +167,78 @@ func (o *callObservation) addError(err error) {
 		o.result.Err = errors.Join(o.result.Err, err)
 	}
 }
+
+// snapshotError returns an error chain with the same behavior as err but
+// without sharing mutable JSON-RPC error values with the caller. A callback
+// can inspect or redact the report without altering what SendMessage or
+// StreamMessage returns.
+func snapshotError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if rpc, ok := err.(*JSONRPCError); ok {
+		return cloneJSONRPCError(rpc)
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		cloned := make([]error, len(children))
+		changed := false
+		for i, child := range children {
+			cloned[i] = snapshotError(child)
+			if cloned[i] != child {
+				changed = true
+			}
+		}
+		if !changed {
+			return err
+		}
+		return multiSnapshotError{msg: err.Error(), errs: cloned}
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		inner := wrapped.Unwrap()
+		if inner == nil {
+			return err
+		}
+		cloned := snapshotError(inner)
+		if cloned == inner {
+			return err
+		}
+		return singleSnapshotError{msg: err.Error(), err: cloned}
+	}
+	return err
+}
+
+func cloneJSONRPCError(err *JSONRPCError) *JSONRPCError {
+	clone := *err
+	if err.Data != nil {
+		if data, marshalErr := json.Marshal(err.Data); marshalErr == nil {
+			var copied interface{}
+			if json.Unmarshal(data, &copied) == nil {
+				clone.Data = copied
+			}
+		}
+	}
+	if inner := err.Unwrap(); inner != nil {
+		clone.WithWrappedError(snapshotError(inner))
+	}
+	return &clone
+}
+
+type singleSnapshotError struct {
+	msg string
+	err error
+}
+
+func (e singleSnapshotError) Error() string { return e.msg }
+func (e singleSnapshotError) Unwrap() error { return e.err }
+
+type multiSnapshotError struct {
+	msg  string
+	errs []error
+}
+
+func (e multiSnapshotError) Error() string   { return e.msg }
+func (e multiSnapshotError) Unwrap() []error { return e.errs }
 
 func (o *callObservation) observeJSONRPCError(body []byte) {
 	if o == nil {
@@ -200,7 +267,9 @@ func (o *callObservation) finishUnary(response *protocol.MessageResult, err erro
 			}
 		}
 	}
-	o.finish(err)
+	// Detach JSON-RPC error values from the error chain returned to the caller
+	// so a callback that redacts the report cannot alter SendMessage's result.
+	o.finish(snapshotError(err))
 }
 
 func (o *callObservation) pending() bool {
@@ -220,8 +289,11 @@ func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEven
 	var final bool
 	switch result := event.Result.(type) {
 	case *protocol.Message:
-		o.invalidDirect = o.invalidDirect || o.result.ResultKind != CallResultNone || !validDirectMessage(result)
-		if o.result.ResultKind == CallResultNone {
+		o.messages++
+		if !validDirectMessage(result) {
+			o.invalidMessage = true
+		}
+		if !o.sawTask && o.result.ResultKind == CallResultNone {
 			o.result.ResultKind = CallResultMessage
 		}
 		return // A direct Message stream must also end cleanly.
@@ -233,7 +305,7 @@ func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEven
 	case *protocol.TaskArtifactUpdateEvent:
 		// Artifact chunks carry no state. LastChunk ends only the artifact.
 	}
-	o.invalidDirect = o.invalidDirect || o.result.ResultKind == CallResultMessage
+	o.sawTask = true
 	o.result.ResultKind = CallResultTask
 	if final || taskRoundEnded(o.result.TaskState) {
 		o.finishStream(nil, true)
@@ -243,7 +315,8 @@ func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEven
 func taskRoundEnded(state protocol.TaskState) bool {
 	switch state {
 	case protocol.TaskStateCompleted, protocol.TaskStateFailed, protocol.TaskStateRejected,
-		protocol.TaskStateCanceled, protocol.TaskStateInputRequired, protocol.TaskStateAuthRequired:
+		protocol.TaskStateCanceled, protocol.TaskStateInputRequired, protocol.TaskStateAuthRequired,
+		protocol.TaskStateUnknown:
 		return true
 	default:
 		return false
@@ -272,23 +345,26 @@ func (o *callObservation) finishStream(err error, roundEnded bool) {
 	if !o.pending() {
 		return
 	}
-	if err == nil && o.invalidDirect {
-		err = ErrInvalidDirectMessage
-	}
 	if err == nil && !roundEnded {
 		switch {
 		case o.result.StreamEventError != nil:
 			err = o.result.StreamEventError
-		case o.result.ResultKind != CallResultMessage:
+		case o.sawTask:
 			err = ErrIncompleteStream
+		case o.messages == 0:
+			err = ErrIncompleteStream
+		case o.invalidMessage:
+			err = ErrInvalidDirectMessage
 		}
 	}
 	o.finish(err)
 }
 
+// validDirectMessage reports whether a direct reply carries the required A2A
+// Message fields: a non-empty messageId and the agent role. Parts may be
+// empty for metadata-only messages.
 func validDirectMessage(message *protocol.Message) bool {
-	if message == nil || message.MessageID == "" ||
-		message.Role != protocol.MessageRoleAgent || len(message.Parts) == 0 {
+	if message == nil || message.MessageID == "" || message.Role != protocol.MessageRoleAgent {
 		return false
 	}
 	for _, part := range message.Parts {

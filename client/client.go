@@ -283,9 +283,11 @@ func (c *A2AClient) processSSEStream(
 	eventsChan chan<- protocol.StreamingMessageEvent,
 	call *callObservation,
 ) {
-	// Ensure resources are cleaned up when the goroutine exits.
-	defer resp.Body.Close()
+	// Ensure resources are cleaned up when the goroutine exits. Defers run in
+	// reverse order: finish the observation, close the response body, then
+	// close the caller's event channel.
 	defer close(eventsChan)
+	defer resp.Body.Close()
 	var streamErr error
 	if call != nil {
 		defer func() { call.finishStream(streamErr, false) }()
