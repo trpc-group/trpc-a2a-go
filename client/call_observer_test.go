@@ -279,7 +279,7 @@ func TestCallObserverLegacyStream(t *testing.T) {
 	}{
 		{name: "direct message", frames: message, count: 1, kind: CallResultMessage},
 		{name: "plain legacy frame and explicit close", frames: sseData(directReply) + "event: close\ndata: done\n\n", count: 1, kind: CallResultMessage},
-		{name: "streamed messages", frames: message + message, count: 2, kind: CallResultMessage},
+		{name: "streamed messages", frames: message + message, count: 2, kind: CallResultMessage, err: ErrInvalidDirectMessage},
 		{name: "metadata-only message", frames: sseData(rpcResult(`{"kind":"message","messageId":"reply","role":"agent","metadata":{"stateDelta":{}}}`)), count: 1, kind: CallResultMessage},
 		{name: "empty message", frames: sseData(`{"kind":"message"}`), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
 		{name: "mixed direct and task", frames: message + done, count: 2, kind: CallResultTask, state: protocol.TaskStateCompleted},
@@ -862,5 +862,204 @@ func TestCallObserverSnapshotsJSONRPCError(t *testing.T) {
 	require.ErrorAs(t, err, &still)
 	assert.Equal(t, -32603, still.Code)
 	assert.Nil(t, still.Data)
+	requireNoCompletion(t, reports)
+}
+
+type sliceHandlerError []string
+
+func (e sliceHandlerError) Error() string { return "slice handler error: " + strings.Join(e, ",") }
+
+func TestCallObserverHandlesNonComparableHandlerError(t *testing.T) {
+	for name, handlerErr := range map[string]error{
+		"single": sliceHandlerError{"handler", "failed"},
+		"joined": errors.Join(sliceHandlerError{"handler", "failed"}, errors.New("other")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+				return nil, handlerErr
+			})
+			c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
+			_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+			require.Error(t, err)
+			var callerSlice sliceHandlerError
+			require.ErrorAs(t, err, &callerSlice)
+			got := takeCompletion(t, reports, "message/send")
+			var reportSlice sliceHandlerError
+			require.ErrorAs(t, got.Err, &reportSlice)
+			assert.Equal(t, err.Error(), got.Err.Error())
+			requireNoCompletion(t, reports)
+		})
+	}
+}
+
+type timeoutErrorWrapper struct {
+	err error
+}
+
+func (w timeoutErrorWrapper) Error() string   { return w.err.Error() }
+func (w timeoutErrorWrapper) Unwrap() error   { return w.err }
+func (w timeoutErrorWrapper) Timeout() bool   { return true }
+func (w timeoutErrorWrapper) Temporary() bool { return false }
+
+func TestCallObserverPreservesWrapperClassification(t *testing.T) {
+	rpcErr := &JSONRPCError{Code: -32603, Message: "remote failed", Data: map[string]interface{}{"trace": "abc"}}
+	handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+		return nil, timeoutErrorWrapper{err: rpcErr}
+	})
+	c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.Error(t, err)
+	var callerTimeout net.Error
+	require.ErrorAs(t, err, &callerTimeout)
+	got := takeCompletion(t, reports, "message/send")
+	var reportTimeout net.Error
+	require.ErrorAs(t, got.Err, &reportTimeout, "wrapper classification must survive the snapshot")
+	assert.True(t, reportTimeout.Timeout())
+	var callerRPC, reportRPC *JSONRPCError
+	require.ErrorAs(t, err, &callerRPC)
+	require.ErrorAs(t, got.Err, &reportRPC)
+	require.NotSame(t, callerRPC, reportRPC)
+	reportRPC.Code = 1
+	reportRPC.Data = "redacted"
+	require.ErrorAs(t, err, &callerRPC)
+	assert.Equal(t, -32603, callerRPC.Code)
+	assert.Equal(t, map[string]interface{}{"trace": "abc"}, callerRPC.Data)
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverSnapshotsStreamSetupJSONRPCError(t *testing.T) {
+	handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+		return nil, &JSONRPCError{Code: -32603, Message: "remote failed", Data: map[string]interface{}{"x": "y"}}
+	})
+	c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
+	_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+	var callerErr *JSONRPCError
+	require.ErrorAs(t, err, &callerErr)
+	got := takeCompletion(t, reports, "message/stream")
+	var reportErr *JSONRPCError
+	require.ErrorAs(t, got.Err, &reportErr)
+	require.NotSame(t, callerErr, reportErr)
+	reportErr.Code = 1
+	reportErr.Data = "redacted"
+	var still *JSONRPCError
+	require.ErrorAs(t, err, &still)
+	assert.Equal(t, -32603, still.Code)
+	assert.Equal(t, map[string]interface{}{"x": "y"}, still.Data)
+	requireNoCompletion(t, reports)
+}
+
+type errAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *errAfterReader) Close() error { return nil }
+
+type bodyProbeTransport struct {
+	gotErr chan error
+}
+
+func (t *bodyProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	_, err := io.ReadAll(req.Body)
+	t.gotErr <- err
+	return nil, err
+}
+
+func TestCallObserverPreservesRequestBodyReadErrors(t *testing.T) {
+	bodyErr := errors.New("body read failed")
+	transport := &bodyProbeTransport{gotErr: make(chan error, 1)}
+	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
+		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+			req.Body = &errAfterReader{
+				data: []byte(`{"jsonrpc":"2.0","id":"1","method":"message/send"}`),
+				err:  bodyErr,
+			}
+			req.GetBody = nil
+			return next.Handle(ctx, hc, req)
+		})
+	})
+	c, reports := newObservedClient(t, "http://unused.test",
+		WithHTTPClient(&http.Client{Transport: transport}), WithMiddleware(middleware))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorIs(t, err, bodyErr)
+	select {
+	case got := <-transport.gotErr:
+		require.ErrorIs(t, got, bodyErr, "the transport must still see the original body read error")
+	case <-time.After(time.Second):
+		t.Fatal("transport was not called")
+	}
+	got := takeCompletion(t, reports, "message/send")
+	require.ErrorIs(t, got.Err, bodyErr)
+	requireNoCompletion(t, reports)
+}
+
+type blockingReadCloser struct {
+	release chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newBlockingReadCloser() *blockingReadCloser {
+	return &blockingReadCloser{release: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (b *blockingReadCloser) Read([]byte) (int, error) {
+	select {
+	case <-b.release:
+		return 0, io.EOF
+	case <-b.closed:
+		return 0, errors.New("closed")
+	}
+}
+
+func (b *blockingReadCloser) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func (b *blockingReadCloser) unblock() {
+	b.once.Do(func() { close(b.closed) })
+	select {
+	case <-b.release:
+	default:
+		close(b.release)
+	}
+}
+
+func TestCallObserverBodyInspectionRespectsCancellation(t *testing.T) {
+	live := newBlockingReadCloser()
+	bodyCopy := newBlockingReadCloser()
+	t.Cleanup(func() {
+		live.unblock()
+		bodyCopy.unblock()
+	})
+	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
+		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+			req.Body = live
+			req.GetBody = func() (io.ReadCloser, error) { return bodyCopy, nil }
+			return next.Handle(ctx, hc, req)
+		})
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	c, reports := newObservedClient(t, srv.URL, WithMiddleware(middleware))
+	start := time.Now()
+	_, err := c.SendMessage(ctx, protocol.SendMessageParams{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 2*time.Second,
+		"body inspection must respect cancellation instead of blocking")
+	got := takeCompletion(t, reports, "message/send")
+	require.ErrorIs(t, got.Err, context.DeadlineExceeded)
 	requireNoCompletion(t, reports)
 }

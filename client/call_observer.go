@@ -7,12 +7,12 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -150,26 +150,64 @@ func (t *sendPostTransport) chainTargetsSend(req *http.Request) bool {
 	return req.Response.Request != nil && t.chainTargetsSend(req.Response.Request)
 }
 
-// requestMethodMatches inspects the JSON-RPC method in the request body and
-// restores the body for the underlying transport. Body-rewriting middleware
-// keeps the JSON content, so the method still identifies the Send request.
+// requestMethodMatches inspects the JSON-RPC method from a replayable copy of
+// the request body. It never consumes the live request body, so body read
+// errors, cancellation, and the transport's own body handling are unaffected.
+// Body-rewriting middleware keeps GetBody replayable with the JSON content, so
+// the method still identifies the Send request.
 func (t *sendPostTransport) requestMethodMatches(req *http.Request) bool {
-	if req.Body == nil || req.Body == http.NoBody {
+	if req.GetBody == nil {
 		return false
 	}
-	body, err := io.ReadAll(req.Body)
-	_ = req.Body.Close()
-	req.Body = io.NopCloser(bytes.NewReader(body))
+	body, err := req.GetBody()
 	if err != nil {
 		return false
 	}
-	var envelope struct {
-		Method string `json:"method"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
+	var closeOnce sync.Once
+	closeBody := func() { closeOnce.Do(func() { _ = body.Close() }) }
+	done := make(chan bool, 1)
+	go func() {
+		defer closeBody()
+		method, ok := decodeJSONRPCMethod(body)
+		done <- ok && method == t.method
+	}()
+	select {
+	case match := <-done:
+		return match
+	case <-req.Context().Done():
+		closeBody()
 		return false
 	}
-	return envelope.Method == t.method
+}
+
+func decodeJSONRPCMethod(body io.Reader) (string, bool) {
+	decoder := json.NewDecoder(body)
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return "", false
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return "", false
+		}
+		name, ok := key.(string)
+		if !ok {
+			return "", false
+		}
+		if name == "method" {
+			var method string
+			if err := decoder.Decode(&method); err != nil {
+				return "", false
+			}
+			return method, true
+		}
+		var skipped json.RawMessage
+		if err := decoder.Decode(&skipped); err != nil {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func (t *sendPostTransport) statusCode() (int, bool) {
@@ -202,10 +240,10 @@ func (o *callObservation) addError(err error) {
 	}
 }
 
-// snapshotError returns an error chain with the same behavior as err but
-// without sharing mutable JSON-RPC error values with the caller. A callback
-// can inspect or redact the report without altering what SendMessage or
-// StreamMessage returns.
+// snapshotError returns an error for the completion report that does not share
+// mutable JSON-RPC error values with the error returned to the caller. The
+// error text and the rest of the chain stay reachable for errors.Is and
+// errors.As, so wrapper classifications such as net.Error are preserved.
 func snapshotError(err error) error {
 	if err == nil {
 		return nil
@@ -213,34 +251,46 @@ func snapshotError(err error) error {
 	if rpc, ok := err.(*JSONRPCError); ok {
 		return cloneJSONRPCError(rpc)
 	}
+	clone := findJSONRPCError(err)
+	if clone == nil {
+		return err
+	}
+	return detachedError{original: err, clone: clone}
+}
+
+// findJSONRPCError returns a detached copy of the first *JSONRPCError in err's
+// chain, or nil when the chain has none.
+func findJSONRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if rpc, ok := err.(*JSONRPCError); ok {
+		return cloneJSONRPCError(rpc)
+	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		children := multi.Unwrap()
-		cloned := make([]error, len(children))
-		changed := false
-		for i, child := range children {
-			cloned[i] = snapshotError(child)
-			if cloned[i] != child {
-				changed = true
+		for _, child := range multi.Unwrap() {
+			if clone := findJSONRPCError(child); clone != nil {
+				return clone
 			}
 		}
-		if !changed {
-			return err
-		}
-		return multiSnapshotError{msg: err.Error(), errs: cloned}
+		return nil
 	}
 	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		inner := wrapped.Unwrap()
-		if inner == nil {
-			return err
-		}
-		cloned := snapshotError(inner)
-		if cloned == inner {
-			return err
-		}
-		return singleSnapshotError{msg: err.Error(), err: cloned}
+		return findJSONRPCError(wrapped.Unwrap())
 	}
-	return err
+	return nil
 }
+
+// detachedError exposes a cloned JSON-RPC error before the original chain so
+// errors.As selects the detached value, while the original chain stays
+// reachable for other classifications and errors.Is.
+type detachedError struct {
+	original error
+	clone    error
+}
+
+func (e detachedError) Error() string   { return e.original.Error() }
+func (e detachedError) Unwrap() []error { return []error{e.clone, e.original} }
 
 func cloneJSONRPCError(err *JSONRPCError) *JSONRPCError {
 	clone := *err
@@ -257,22 +307,6 @@ func cloneJSONRPCError(err *JSONRPCError) *JSONRPCError {
 	}
 	return &clone
 }
-
-type singleSnapshotError struct {
-	msg string
-	err error
-}
-
-func (e singleSnapshotError) Error() string { return e.msg }
-func (e singleSnapshotError) Unwrap() error { return e.err }
-
-type multiSnapshotError struct {
-	msg  string
-	errs []error
-}
-
-func (e multiSnapshotError) Error() string   { return e.msg }
-func (e multiSnapshotError) Unwrap() []error { return e.errs }
 
 func (o *callObservation) observeJSONRPCError(body []byte) {
 	if o == nil {
@@ -387,7 +421,7 @@ func (o *callObservation) finishStream(err error, roundEnded bool) {
 			err = ErrIncompleteStream
 		case o.messages == 0:
 			err = ErrIncompleteStream
-		case o.invalidMessage:
+		case o.invalidMessage || o.messages > 1:
 			err = ErrInvalidDirectMessage
 		}
 	}

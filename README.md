@@ -97,7 +97,7 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state (including `unknown`), or a state waiting for
 input or authentication. A direct Message stream completes when the stream ends
-cleanly after one or more agent messages; message parts may be empty for
+cleanly after exactly one valid agent message; message parts may be empty for
 metadata-only messages. Message frames that arrive alongside Task events, such
 as streamed chunks, do not invalidate the Task result. A later task round end
 can still complete a call with a skipped frame error in `StreamEventError`.

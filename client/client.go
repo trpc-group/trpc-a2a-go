@@ -180,7 +180,7 @@ func (c *A2AClient) StreamMessage(
 	if call != nil {
 		defer func() {
 			if err != nil {
-				call.finish(err)
+				call.finish(snapshotError(err))
 			}
 		}()
 	}
