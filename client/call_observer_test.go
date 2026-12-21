@@ -785,30 +785,77 @@ func (b *countCloseBody) Close() error {
 	return nil
 }
 
-func TestCallObserverClosesHandlerReturnedResponseBodyOnError(t *testing.T) {
+func TestHandlerOwnsResponseBodyOnError(t *testing.T) {
 	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
-			body := &countCloseBody{Reader: strings.NewReader("error body")}
-			handlerErr := errors.New("status error")
-			handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: http.StatusBadGateway, Body: body}, handlerErr
+		operation := "message/send"
+		if stream {
+			operation = "message/stream"
+		}
+		for _, observe := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/observed=%t", operation, observe), func(t *testing.T) {
+				body := &countCloseBody{Reader: strings.NewReader("error body")}
+				handlerErr := errors.New("status error")
+				handler := WithHTTPReqHandler(httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+					_ = body.Close()
+					return &http.Response{StatusCode: http.StatusBadGateway, Body: body}, handlerErr
+				}))
+
+				var c *A2AClient
+				var reports <-chan completionReport
+				if observe {
+					c, reports = newObservedClient(t, "http://unused.test", handler)
+				} else {
+					var err error
+					c, err = NewA2AClient("http://unused.test", handler)
+					require.NoError(t, err)
+				}
+
+				var err error
+				if stream {
+					_, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+				} else {
+					_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
+				}
+				require.ErrorIs(t, err, handlerErr)
+				assert.Equal(t, int32(1), body.closes.Load(), "only the handler should close the body on error")
+				if observe {
+					got := takeCompletion(t, reports, operation)
+					assert.Equal(t, http.StatusBadGateway, got.HTTPStatus)
+					assert.ErrorIs(t, got.Err, handlerErr)
+					requireNoCompletion(t, reports)
+				}
 			})
-			c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
-			operation := "message/send"
-			var err error
-			if stream {
-				operation = "message/stream"
-				_, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
-			} else {
-				_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
-			}
-			require.ErrorIs(t, err, handlerErr)
-			got := takeCompletion(t, reports, operation)
-			assert.Equal(t, http.StatusBadGateway, got.HTTPStatus)
-			assert.Equal(t, int32(1), body.closes.Load(), "client must close the response body returned with an error")
-			requireNoCompletion(t, reports)
-		})
+		}
 	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestDefaultHTTPHandlerRedirectErrorClosesBodyOnce(t *testing.T) {
+	body := &countCloseBody{Reader: strings.NewReader("redirect")}
+	redirectErr := errors.New("reject redirect")
+	httpClient := &http.Client{
+		Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": {"/redirected"}},
+				Body:       body,
+			}, nil
+		}),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return redirectErr
+		},
+	}
+	c, err := NewA2AClient("http://unused.test", WithHTTPClient(httpClient))
+	require.NoError(t, err)
+
+	_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.ErrorIs(t, err, redirectErr)
+	assert.Equal(t, int32(1), body.closes.Load(), "net/http closes the response body on redirect error")
 }
 
 func TestCallObserverHandlerErrorWithoutResponse(t *testing.T) {

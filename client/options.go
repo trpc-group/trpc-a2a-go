@@ -20,16 +20,18 @@ type Option func(*A2AClient)
 
 // HTTPReqHandler is a custom HTTP request handler for a2a client.
 //
-// Call completion observation reports HTTPStatus from the response this
-// handler returns for a send request (message/send or message/stream). A
-// handler that reports an error for an HTTP status should return that response
-// together with the error, as in "return response, err", so the status is
-// observed. The response body may be closed before returning; the client also
-// closes any non-nil response body returned with an error. When the handler
-// returns no response, HTTPStatus is zero and the original error is kept.
+// When Handle returns an error, the handler is responsible for closing any
+// response body it still owns. A response returned with an error provides
+// status metadata only, and the client leaves its body untouched. When Handle
+// returns a response with a nil error, the client takes ownership of the body.
 //
-// For streaming requests, the returned response body (including error responses)
-// must support Close being called concurrently with Read. Close must unblock a
+// Call completion observation reports HTTPStatus from the response this
+// handler returns for a send request (message/send or message/stream), even
+// when the response accompanies an error. When the handler returns no
+// response, HTTPStatus is zero and the original error is kept.
+//
+// For streaming requests, a response body returned with a nil error must
+// support Close being called concurrently with Read. Close must unblock a
 // pending Read so that request cancellation can finish. Handlers and middleware
 // that wrap response bodies must preserve these properties; implementing
 // io.ReadCloser alone, such as io.NopCloser around a blocking reader, is not enough.

@@ -239,9 +239,6 @@ func (c *A2AClient) sendA2AStreamRequest(
 
 	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -486,9 +483,6 @@ func (c *A2AClient) doRequest(
 	log.Debugf("A2A Client Request -> Method: %s, ID: %v, URL: %s", request.Method, request.ID, targetURL)
 	resp, err := c.handleRequest(ctx, req, call)
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
 		return nil, fmt.Errorf("a2aClient.doRequest: http request failed: %w", err)
 	}
 	if resp == nil || resp.Body == nil {
@@ -761,20 +755,13 @@ func (h *httpRequestHandler) Handle(
 	client *http.Client,
 	req *http.Request,
 ) (*http.Response, error) {
-	var err error
-	var resp *http.Response
-	defer func() {
-		if err != nil && resp != nil {
-			resp.Body.Close()
-		}
-	}()
-
 	if client == nil {
 		return nil, fmt.Errorf("a2aClient.httpRequestHandler: http client is nil")
 	}
 
-	resp, err = client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
+		// If Do returns a response with an error, its body is already closed.
 		return nil, fmt.Errorf("a2aClient.httpRequestHandler: http request failed: %w", err)
 	}
 

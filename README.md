@@ -99,9 +99,11 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 so it reflects handler retries and redirects. A custom handler that converts a
 non-2xx Send response into an error should return the Send response together
 with the error (`return response, err`). When the handler returns no response,
-`HTTPStatus` is zero and the original error is kept. The response body may be
-closed before returning; the client also closes any response body returned with
-an error.
+`HTTPStatus` is zero and the original error is kept. When the handler returns
+an error, it is responsible for closing any response body it still owns. The
+client uses an accompanying response only for status metadata. When the
+handler returns a response with a nil error, the client owns and closes its
+body.
 
 A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state (including `unknown`), or a state waiting for
