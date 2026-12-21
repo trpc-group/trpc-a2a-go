@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -458,146 +457,6 @@ func TestCallObserverCallerStopsStream(t *testing.T) {
 	}
 }
 
-// This transport depends on the legacy cancel hook instead of request context.
-type legacyTimeoutTransport struct {
-	canceled chan struct{}
-}
-
-func (r legacyTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	defer req.Body.Close()
-	select {
-	case <-r.canceled:
-		return nil, errors.New("transport canceled")
-	case <-time.After(2 * time.Second):
-		return nil, errors.New("transport did not receive CancelRequest")
-	}
-}
-
-func (r legacyTimeoutTransport) CancelRequest(*http.Request) {
-	close(r.canceled)
-}
-
-func TestCallObserverForwardsLegacyTransportCancellation(t *testing.T) {
-	transport := legacyTimeoutTransport{canceled: make(chan struct{})}
-	c, reports := newObservedClient(t, "http://unused.test",
-		WithHTTPClient(&http.Client{Transport: transport, Timeout: 100 * time.Millisecond}))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.Error(t, err)
-	got := takeCompletion(t, reports, "message/send")
-	assert.Zero(t, got.HTTPStatus)
-	var timeout net.Error
-	require.ErrorAs(t, got.Err, &timeout)
-	assert.True(t, timeout.Timeout())
-	select {
-	case <-transport.canceled:
-	default:
-		t.Error("HTTP client timeout did not reach the transport")
-	}
-	requireNoCompletion(t, reports)
-}
-
-func TestCallObserverTracksLastSendPOST(t *testing.T) {
-	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("X-Auxiliary") != "" {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
-				switch r.URL.Path {
-				case "/":
-					http.Redirect(w, r, "/followed", status)
-				case "/followed":
-					w.WriteHeader(http.StatusForbidden)
-				default:
-					w.WriteHeader(http.StatusServiceUnavailable)
-				}
-			}))
-			t.Cleanup(srv.Close)
-			handlerErr := errors.New("middleware returned no Send response")
-			middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
-				return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-					resp, err := next.Handle(ctx, hc, req.Clone(ctx))
-					if err != nil {
-						return nil, err
-					}
-					_ = resp.Body.Close()
-					aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, nil)
-					if err != nil {
-						return nil, err
-					}
-					aux.Header.Set("X-Auxiliary", "1")
-					resp, err = next.Handle(ctx, hc, aux)
-					if err != nil {
-						return nil, err
-					}
-					_ = resp.Body.Close()
-					return nil, handlerErr
-				})
-			})
-			c, reports := newObservedClient(t, srv.URL, WithMiddleware(middleware))
-			_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-			require.ErrorIs(t, err, handlerErr)
-			got := takeCompletion(t, reports, "message/send")
-			assert.ErrorIs(t, got.Err, handlerErr)
-			want := http.StatusFound
-			if status == http.StatusTemporaryRedirect {
-				want = http.StatusForbidden
-			}
-			assert.Equal(t, want, got.HTTPStatus)
-			requireNoCompletion(t, reports)
-		})
-	}
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-func TestSendPostTransportMatchesRedirectWithoutGetBody(t *testing.T) {
-	const target = "http://example.test/"
-	initialReq, err := http.NewRequest(http.MethodPost, target,
-		strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"message/send","params":{}}`))
-	require.NoError(t, err)
-	initialResp := &http.Response{
-		StatusCode: http.StatusTemporaryRedirect,
-		Body:       io.NopCloser(strings.NewReader("")),
-	}
-	var calls int
-	observed := &sendPostTransport{
-		next: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			calls++
-			if calls == 1 {
-				return initialResp, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusForbidden,
-				Body:       io.NopCloser(strings.NewReader("")),
-			}, nil
-		}),
-		target: target,
-		method: protocol.MethodMessageSend,
-	}
-
-	resp, err := observed.RoundTrip(initialReq)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
-
-	redirectReq, err := http.NewRequest(http.MethodPost, "http://example.test/followed", nil)
-	require.NoError(t, err)
-	redirectReq.Response = initialResp
-	redirectReq.GetBody = nil
-
-	resp, err = observed.RoundTrip(redirectReq)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
-	status, ok := observed.statusCode()
-	require.True(t, ok)
-	assert.Equal(t, http.StatusForbidden, status)
-}
-
 func TestCallObserverConcurrentScopeAndWireFormat(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Empty(t, r.Header.Get("A2A-Version"))
@@ -739,161 +598,6 @@ func TestStreamKeepsDecodedEventAfterClientTimeout(t *testing.T) {
 	}
 }
 
-func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/":
-			if r.Header.Get("X-Auxiliary") != "" {
-				http.Redirect(w, r, "/aux-followed", http.StatusTemporaryRedirect)
-				return
-			}
-			w.WriteHeader(http.StatusForbidden)
-		case "/aux-followed":
-			w.WriteHeader(http.StatusServiceUnavailable)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	handlerErr := errors.New("handler returns only an error")
-	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-		resp, err := hc.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/", nil)
-		if err != nil {
-			return nil, err
-		}
-		aux.Header.Set("X-Auxiliary", "1")
-		resp, err = hc.Do(aux)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		return nil, handlerErr
-	})
-	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.ErrorIs(t, err, handlerErr)
-	got := takeCompletion(t, reports, "message/send")
-	assert.ErrorIs(t, got.Err, handlerErr)
-	assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
-	requireNoCompletion(t, reports)
-}
-
-func TestCallObserverIgnoresSameURLAuxiliaryMethodStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if strings.Contains(string(body), `"tasks/get"`) {
-			if r.URL.Path == "/" {
-				http.Redirect(w, r, "/aux-followed", http.StatusTemporaryRedirect)
-				return
-			}
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	t.Cleanup(srv.Close)
-	handlerErr := errors.New("handler returns only an error")
-	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-		resp, err := hc.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		auxBody := `{"jsonrpc":"2.0","id":"aux","method":"tasks/get","params":{"id":"task"}}`
-		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/", strings.NewReader(auxBody))
-		if err != nil {
-			return nil, err
-		}
-		aux.Header.Set("Content-Type", "application/json")
-		auxResp, err := hc.Do(aux)
-		if err != nil {
-			return nil, err
-		}
-		_ = auxResp.Body.Close()
-		return nil, handlerErr
-	})
-	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.ErrorIs(t, err, handlerErr)
-	got := takeCompletion(t, reports, "message/send")
-	assert.ErrorIs(t, got.Err, handlerErr)
-	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
-		"an auxiliary RPC method on the same URL must not replace the Send status")
-	requireNoCompletion(t, reports)
-}
-
-func TestCallObserverUsesTrackedSendStatusOverAuxiliaryResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Auxiliary") != "" {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	t.Cleanup(srv.Close)
-	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-		resp, err := hc.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		aux, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/aux", nil)
-		if err != nil {
-			return nil, err
-		}
-		aux.Header.Set("X-Auxiliary", "1")
-		return hc.Do(aux)
-	})
-	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.Error(t, err)
-	got := takeCompletion(t, reports, "message/send")
-	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
-		"an auxiliary POST response must not replace the tracked Send status")
-	requireNoCompletion(t, reports)
-}
-
-func TestCallObserverTracksSendStatusThroughBodyRewritingMiddleware(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	t.Cleanup(srv.Close)
-	requestErr := errors.New("non-2xx response")
-	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-		resp, err := hc.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("%w: %d", requestErr, resp.StatusCode)
-		}
-		return resp, nil
-	})
-	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
-		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-			if _, err := httputil.DumpRequestOut(req, true); err != nil {
-				return nil, err
-			}
-			return next.Handle(ctx, hc, req)
-		})
-	})
-	c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler), WithMiddleware(middleware))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.ErrorIs(t, err, requestErr)
-	got := takeCompletion(t, reports, "message/send")
-	assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
-		"replacing the request body in middleware must not lose the Send status")
-	assert.ErrorIs(t, got.Err, requestErr)
-	requireNoCompletion(t, reports)
-}
-
 func TestCallObserverSnapshotsJSONRPCError(t *testing.T) {
 	c, reports := newObservedClient(t, "http://unused.test",
 		observedReply(http.StatusOK, "application/json", io.NopCloser(strings.NewReader(rpcFailure))))
@@ -996,123 +700,7 @@ func TestCallObserverSnapshotsStreamSetupJSONRPCError(t *testing.T) {
 	requireNoCompletion(t, reports)
 }
 
-type errAfterReader struct {
-	data []byte
-	err  error
-}
-
-func (r *errAfterReader) Read(p []byte) (int, error) {
-	if len(r.data) > 0 {
-		n := copy(p, r.data)
-		r.data = r.data[n:]
-		return n, nil
-	}
-	return 0, r.err
-}
-
-func (r *errAfterReader) Close() error { return nil }
-
-type bodyProbeTransport struct {
-	gotErr chan error
-}
-
-func (t *bodyProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	_, err := io.ReadAll(req.Body)
-	t.gotErr <- err
-	return nil, err
-}
-
-func TestCallObserverPreservesRequestBodyReadErrors(t *testing.T) {
-	bodyErr := errors.New("body read failed")
-	transport := &bodyProbeTransport{gotErr: make(chan error, 1)}
-	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
-		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-			req.Body = &errAfterReader{
-				data: []byte(`{"jsonrpc":"2.0","id":"1","method":"message/send"}`),
-				err:  bodyErr,
-			}
-			req.GetBody = nil
-			return next.Handle(ctx, hc, req)
-		})
-	})
-	c, reports := newObservedClient(t, "http://unused.test",
-		WithHTTPClient(&http.Client{Transport: transport}), WithMiddleware(middleware))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.ErrorIs(t, err, bodyErr)
-	select {
-	case got := <-transport.gotErr:
-		require.ErrorIs(t, got, bodyErr, "the transport must still see the original body read error")
-	case <-time.After(time.Second):
-		t.Fatal("transport was not called")
-	}
-	got := takeCompletion(t, reports, "message/send")
-	require.ErrorIs(t, got.Err, bodyErr)
-	requireNoCompletion(t, reports)
-}
-
-type blockingReadCloser struct {
-	release chan struct{}
-	closed  chan struct{}
-	once    sync.Once
-}
-
-func newBlockingReadCloser() *blockingReadCloser {
-	return &blockingReadCloser{release: make(chan struct{}), closed: make(chan struct{})}
-}
-
-func (b *blockingReadCloser) Read([]byte) (int, error) {
-	select {
-	case <-b.release:
-		return 0, io.EOF
-	case <-b.closed:
-		return 0, errors.New("closed")
-	}
-}
-
-func (b *blockingReadCloser) Close() error {
-	b.once.Do(func() { close(b.closed) })
-	return nil
-}
-
-func (b *blockingReadCloser) unblock() {
-	b.once.Do(func() { close(b.closed) })
-	select {
-	case <-b.release:
-	default:
-		close(b.release)
-	}
-}
-
-func TestCallObserverBodyInspectionRespectsCancellation(t *testing.T) {
-	live := newBlockingReadCloser()
-	bodyCopy := newBlockingReadCloser()
-	t.Cleanup(func() {
-		live.unblock()
-		bodyCopy.unblock()
-	})
-	middleware := middlewareFunc(func(next HTTPReqHandler) HTTPReqHandler {
-		return httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
-			req.Body = live
-			req.GetBody = func() (io.ReadCloser, error) { return bodyCopy, nil }
-			return next.Handle(ctx, hc, req)
-		})
-	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	t.Cleanup(srv.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	c, reports := newObservedClient(t, srv.URL, WithMiddleware(middleware))
-	start := time.Now()
-	_, err := c.SendMessage(ctx, protocol.SendMessageParams{})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), 2*time.Second,
-		"body inspection must respect cancellation instead of blocking")
-	got := takeCompletion(t, reports, "message/send")
-	require.ErrorIs(t, got.Err, context.DeadlineExceeded)
-	requireNoCompletion(t, reports)
-}
-
-func TestCallObserverHandlerResponseStatusWithoutGetBody(t *testing.T) {
+func TestCallObserverHandlerResponseStatusOnError(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		stream    bool
@@ -1157,7 +745,7 @@ func TestCallObserverHandlerResponseStatusWithoutGetBody(t *testing.T) {
 	}
 }
 
-func TestCallObserverHandlerResponseStatusAfterRedirectWithoutGetBody(t *testing.T) {
+func TestCallObserverHandlerResponseStatusAfterRedirect(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
@@ -1221,4 +809,98 @@ func TestCallObserverClosesHandlerReturnedResponseBodyOnError(t *testing.T) {
 			requireNoCompletion(t, reports)
 		})
 	}
+}
+
+func TestCallObserverHandlerErrorWithoutResponse(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(srv.Close)
+			handlerErr := errors.New("A2A endpoint returned HTTP status 503")
+			handler := httpReqHandlerFunc(func(_ context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+				resp, err := hc.Do(req)
+				if err != nil {
+					return nil, err
+				}
+				_ = resp.Body.Close()
+				return nil, handlerErr
+			})
+			c, reports := newObservedClient(t, srv.URL, WithHTTPReqHandler(handler))
+			operation := "message/send"
+			var err error
+			if stream {
+				operation = "message/stream"
+				_, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			} else {
+				_, err = c.SendMessage(context.Background(), protocol.SendMessageParams{})
+			}
+			require.ErrorIs(t, err, handlerErr)
+			got := takeCompletion(t, reports, operation)
+			assert.Zero(t, got.HTTPStatus, "a handler that returns no response leaves the status zero")
+			assert.ErrorIs(t, got.Err, handlerErr, "the original error is kept")
+			requireNoCompletion(t, reports)
+		})
+	}
+}
+
+func TestCallObserverHandlerRetryReportsFinalStatus(t *testing.T) {
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failing.Close)
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, rpcResult(directReply))
+	}))
+	t.Cleanup(healthy.Close)
+	handler := httpReqHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+		first, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		_ = first.Body.Close()
+		if first.StatusCode >= 200 && first.StatusCode < 300 {
+			return first, nil
+		}
+		retryBody := `{"jsonrpc":"2.0","id":"test","method":"message/send","params":{}}`
+		retry, err := http.NewRequestWithContext(ctx, http.MethodPost, healthy.URL, strings.NewReader(retryBody))
+		if err != nil {
+			return nil, err
+		}
+		retry.Header.Set("Content-Type", "application/json")
+		return hc.Do(retry)
+	})
+	c, reports := newObservedClient(t, failing.URL, WithHTTPReqHandler(handler))
+	response, err := c.SendMessage(context.Background(), protocol.SendMessageParams{RPCID: "test"})
+	require.NoError(t, err)
+	require.IsType(t, &protocol.Message{}, response.Result)
+	got := takeCompletion(t, reports, "message/send")
+	assert.Equal(t, http.StatusOK, got.HTTPStatus,
+		"the response the handler returned after its retry must decide the status")
+	assert.NoError(t, got.Err)
+	assert.Equal(t, CallResultMessage, got.ResultKind)
+	requireNoCompletion(t, reports)
+}
+
+func TestCallObserverPassesConfiguredClientToHandler(t *testing.T) {
+	var got *http.Client
+	handler := httpReqHandlerFunc(func(_ context.Context, hc *http.Client, _ *http.Request) (*http.Response, error) {
+		got = hc
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(rpcResult(directReply))),
+		}, nil
+	})
+	c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
+	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+	require.NoError(t, err)
+	assert.Same(t, c.httpClient, got, "observation must not replace the configured HTTP client")
+	takeCompletion(t, reports, "message/send")
+	requireNoCompletion(t, reports)
 }

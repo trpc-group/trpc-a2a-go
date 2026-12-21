@@ -86,20 +86,22 @@ each `SendMessage` (`message/send`) or `StreamMessage` (`message/stream`)
 call, including request and stream setup failures. It is disabled by default.
 Agent Card requests, task queries, and resubscriptions generate no callbacks.
 
-`CallCompletion` reports the operation, last Send POST status (zero without a
-response), result kind, last task state, error, completion time, and duration.
+`CallCompletion` reports the operation, the HTTP status of the response the
+request handler returned for the Send (zero without a response), result kind,
+last task state, error, completion time, and duration.
 Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 `Err`. A `submitted` task from a nonblocking call is a snapshot. Use
 `errors.As` for `*client.JSONRPCError` or `net.Error` and
 `errors.Is` for cancellation, `client.ErrIncompleteStream`, and
 `client.ErrInvalidDirectMessage`.
 
-A custom `HTTPReqHandler` that converts a non-2xx Send response into an error
-should return the Send response together with the error (`return response,
-err`), as returning only the error leaves `HTTPStatus` zero when the transport
-could not correlate the Send POST (for example, when `Request.GetBody` is nil).
-The response body may be closed before returning; the client also closes any
-response body returned with an error.
+`HTTPStatus` comes from the response the `HTTPReqHandler` returns for the Send,
+so it reflects handler retries and redirects. A custom handler that converts a
+non-2xx Send response into an error should return the Send response together
+with the error (`return response, err`). When the handler returns no response,
+`HTTPStatus` is zero and the original error is kept. The response body may be
+closed before returning; the client also closes any response body returned with
+an error.
 
 A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state (including `unknown`), or a state waiting for
