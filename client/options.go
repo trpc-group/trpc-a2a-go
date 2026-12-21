@@ -18,7 +18,19 @@ import (
 // Option is a functional option type for configuring the A2AClient.
 type Option func(*A2AClient)
 
-// HTTPReqHandler is a custom HTTP request handler for a2a client.
+// HTTPReqHandler is a custom HTTP request handler for the A2A client.
+//
+// When Handle returns an error, the handler closes any response body it still
+// owns. The client uses an accompanying response only for its status code.
+// When Handle returns a response with a nil error, the client owns its body.
+//
+// Call completion observation uses the final response Handle returns for
+// SendMessage or StreamMessage, including retries and redirects handled by
+// Handle. Return both the response and the error when reporting an HTTP status
+// error. Without a response, the observation records HTTPStatus as zero.
+//
+// A streaming response body returned with a nil error must allow Close to run
+// concurrently with Read and unblock a pending Read on cancellation.
 type HTTPReqHandler interface {
 	Handle(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error)
 }

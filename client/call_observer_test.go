@@ -253,22 +253,30 @@ func TestCallObserverBodyReadFailure(t *testing.T) {
 }
 
 func TestCallObserverRedirectRejected(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
-	}))
-	defer srv.Close()
 	redirectErr := errors.New("redirect denied")
-	transport := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return redirectErr }}
-	c, reports := observeClient(t, srv.URL, protocol.ProtocolBindingJSONRPC, client.WithHTTPClient(transport))
+	body := &readCloseTracker{reader: strings.NewReader("redirect")}
+	httpClient := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": {"/other"}},
+				Body:       body,
+			}, nil
+		}),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return redirectErr },
+	}
+	c, reports := observedClient(t, protocol.ProtocolBindingJSONRPC, client.WithHTTPClient(httpClient))
 	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
 	require.ErrorIs(t, err, redirectErr)
 	got := takeCompletion(t, reports, protocol.MethodMessageSend)
 	assert.ErrorIs(t, got.Err, redirectErr)
 	assert.Equal(t, http.StatusTemporaryRedirect, got.HTTPStatus)
+	assert.Equal(t, int32(1), body.closes.Load())
 	assertNoCompletion(t, reports)
 }
 
-func TestCallObserverUsesLastSendPOSTStatus(t *testing.T) {
+func TestCallObserverUsesFinalRedirectResponseStatus(t *testing.T) {
 	for _, binding := range bindings {
 		for _, streaming := range []bool{false, true} {
 			for _, redirect := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
@@ -300,11 +308,7 @@ func TestCallObserverUsesLastSendPOSTStatus(t *testing.T) {
 					require.ErrorContains(t, err, "403")
 					got := takeCompletion(t, reports, operation)
 					assert.ErrorContains(t, got.Err, "403")
-					wantStatus := http.StatusFound
-					if redirect == http.StatusTemporaryRedirect {
-						wantStatus = http.StatusForbidden
-					}
-					assert.Equal(t, wantStatus, got.HTTPStatus)
+					assert.Equal(t, http.StatusForbidden, got.HTTPStatus)
 					assertNoCompletion(t, reports)
 				})
 			}

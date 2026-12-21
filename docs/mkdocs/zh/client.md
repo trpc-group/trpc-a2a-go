@@ -173,7 +173,14 @@ JSON-RPC 和 HTTP+JSON 下，每次 `SendMessage` 或 `StreamMessage` 调用都�
 本地完成时间和耗时。Task 状态和 `Err` 需分开判断：HTTP 200 且 `Err == nil` 时，
 `FAILED` 仍是失败的任务，`SUBMITTED` 仍只是提交后的快照。可通过 `errors.Is` 判断
 context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessage`，
-通过 `errors.As` 读取 `*client.JSONRPCError` 和 `net.Error`（包括 `Timeout()`）。
+通过 `errors.As` 读取 `*client.JSONRPCError`、HTTP+JSON 的 `*taskmanager.Error`，
+以及 `net.Error`（包括 `Timeout()`）。回调收到独立的协议错误副本，可单独脱敏。
+
+`HTTPStatus` 取 `HTTPReqHandler` 最终返回的响应状态码，包括重试和重定向后的结果。
+如果 Handler 将非 2xx Send 响应转换成错误，应自行关闭响应体，再返回 `response, err`。
+客户端读取该响应的状态码。Handler 返回 nil 错误时，响应体由客户端接管和关闭。
+Handler 只返回错误时，`HTTPStatus` 为 0。自定义流式响应体应支持并发调用 `Read` 和
+`Close`，以便客户端在调用方取消时中断读取。
 
 Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进入事件通道，并以该帧结束
 本轮观测：此后到达的帧仍会交给调用方，但不会修改已上报的结果。直接 Message
@@ -182,8 +189,8 @@ Task 流在解析出终态或挂起态时记录完成时间，早于对应帧进
 字段不合规的消息上报 `ErrInvalidDirectMessage`，已解析的帧仍会交给调用方。被跳过的帧
 错误单独记录在 `StreamEventError`；若随后收到 Task 本轮结束状态，该帧错误不作为最终
 `Err`。观测不会改变流的读取和事件投递方式：帧按顺序交给消费者通道，消费过慢时
-仍会反压，可能推迟记录 `CompletedAt` 的时间；调用方取消或 HTTP 客户端超时也可能在
-本轮结束被观测到之前终止流。回调必须支持并发并尽快返回。
+仍会反压，可能推迟记录 `CompletedAt` 的时间。响应体先关闭，事件通道随后关闭。
+调用方取消或 HTTP 客户端超时可能在本轮结束被观测到之前终止流。回调必须支持并发并尽快返回。
 
 ## 任务管理
 

@@ -111,7 +111,18 @@ last Task state, error, local completion time, and elapsed duration. Interpret
 the Task state separately from `Err`: HTTP 200 and `Err == nil` do not make a
 `FAILED` Task or a `SUBMITTED` snapshot a completed Task. Use `errors.Is` for
 context errors, `client.ErrIncompleteStream` and `client.ErrInvalidDirectMessage`,
-and `errors.As` for `*client.JSONRPCError` and `net.Error` (including `Timeout()`).
+and `errors.As` for `*client.JSONRPCError`, `*taskmanager.Error` on HTTP+JSON, and
+`net.Error` (including `Timeout()`). Protocol errors in completion reports are
+copied so the callback can redact their fields independently of the error
+returned by the call.
+
+`HTTPStatus` comes from the final response returned by `HTTPReqHandler`, including
+after retries and redirects. A handler that turns a non-2xx Send response into
+an error should close the response body and return `response, err`. The client
+uses that response's status code and takes ownership of the body when the
+handler returns a nil error. An error returned without a response produces
+`HTTPStatus == 0`. Custom streaming bodies must support concurrent `Read` and
+`Close` so the client can unblock a read when the caller cancels.
 
 For a Task stream, completion is recorded when a terminal or interrupted state
 is decoded, before that frame is sent on the channel. That frame ends the
@@ -125,9 +136,10 @@ without null entries; an empty, repeated, or malformed Message reports
 outcome; a later Task round end can supersede it. Observation does not change
 how a stream reads or delivers events: frames are handed to the consumer
 channel in order, and a slow consumer applies backpressure, which can delay
-when `CompletedAt` is recorded. A caller cancellation or an HTTP client timeout
-can likewise stop the stream before the round end is observed. The callback
-must be safe for concurrent use and return promptly.
+when `CompletedAt` is recorded. The response body is closed before the event
+channel. A caller cancellation or an HTTP client timeout can stop the stream
+before the round end is observed. The callback must be safe for concurrent use
+and return promptly.
 
 ## Task management
 

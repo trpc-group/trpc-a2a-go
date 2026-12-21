@@ -108,7 +108,7 @@ func TestCallObserverIgnoresAuxiliaryPOSTStatus(t *testing.T) {
 			_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
 			require.ErrorIs(t, err, handlerErr)
 			got := takeCompletion(t, reports, protocol.MethodMessageSend)
-			assert.Equal(t, http.StatusOK, got.HTTPStatus)
+			assert.Zero(t, got.HTTPStatus)
 			assert.ErrorIs(t, got.Err, handlerErr)
 			assertNoCompletion(t, reports)
 		})
@@ -158,7 +158,7 @@ func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
 					return nil, err
 				}
 				_ = auxResp.Body.Close()
-				return nil, handlerErr
+				return resp, handlerErr
 			})
 			c, reports := observedClient(t, binding,
 				client.WithHTTPClient(&http.Client{Transport: auxiliaryRedirectTransport()}),
@@ -169,6 +169,158 @@ func TestCallObserverIgnoresRedirectedAuxiliaryPOSTStatus(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, got.HTTPStatus,
 				"a redirected auxiliary POST must not replace the Send status")
 			assert.ErrorIs(t, got.Err, handlerErr)
+			assertNoCompletion(t, reports)
+		})
+	}
+}
+
+func TestCallObserverUsesHandlerRetryResponse(t *testing.T) {
+	for _, binding := range bindings {
+		for _, streaming := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", binding, streaming), func(t *testing.T) {
+				configuredClient := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					_ = req.Body.Close()
+					if req.URL.Host == "example.test" {
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+					}
+					result := boundResult(binding, messageResponse)
+					contentType := protocol.MediaTypeJSON
+					if streaming {
+						result = sseFrame(result)
+						contentType = protocol.MediaTypeEventStream
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {contentType}},
+						Body:       io.NopCloser(strings.NewReader(result)),
+					}, nil
+				})}
+				handler := requestHandlerFunc(func(ctx context.Context, hc *http.Client, req *http.Request) (*http.Response, error) {
+					assert.Same(t, configuredClient, hc)
+					first, err := hc.Do(req) //nolint:gosec // A test transport handles the fixed example.test URL.
+					if err != nil {
+						return first, err
+					}
+					_ = first.Body.Close()
+					assert.Equal(t, http.StatusServiceUnavailable, first.StatusCode)
+
+					retry := req.Clone(ctx)
+					retry.URL.Host = "retry.example.test"
+					retry.Host = retry.URL.Host
+					retry.Body, err = req.GetBody()
+					if err != nil {
+						return nil, err
+					}
+					return hc.Do(retry) //nolint:gosec // The same test transport handles the retry URL.
+				})
+				c, reports := observedClient(t, binding, client.WithHTTPClient(configuredClient), client.WithHTTPReqHandler(handler))
+				operation := protocol.MethodMessageSend
+				if streaming {
+					operation = protocol.MethodMessageStream
+					events, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+					require.NoError(t, err)
+					require.Len(t, drainStream(t, events), 1)
+				} else {
+					response, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+					require.NoError(t, err)
+					require.NotNil(t, response.GetMessage())
+				}
+				got := takeCompletion(t, reports, operation)
+				assert.Equal(t, http.StatusOK, got.HTTPStatus)
+				assert.Equal(t, client.CallResultMessage, got.ResultKind)
+				assert.NoError(t, got.Err)
+				assertNoCompletion(t, reports)
+			})
+		}
+	}
+}
+
+func TestHandlerResponseBodyOwnership(t *testing.T) {
+	for _, binding := range bindings {
+		for _, streaming := range []bool{false, true} {
+			for _, enabled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%t/observed=%t", binding, streaming, enabled), func(t *testing.T) {
+					handlerErr := errors.New("handler rejected Send response")
+					body := &readCloseTracker{reader: strings.NewReader("")}
+					handler := requestHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
+						_ = body.Close()
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: body}, handlerErr
+					})
+					opts := []client.Option{client.WithHTTPReqHandler(handler)}
+					if !enabled {
+						opts = append(opts, client.WithCallCompletionCallback(nil))
+					}
+					c, reports := observedClient(t, binding, opts...)
+					operation := protocol.MethodMessageSend
+					if streaming {
+						operation = protocol.MethodMessageStream
+						_, err := c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+						require.ErrorIs(t, err, handlerErr)
+					} else {
+						_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
+						require.ErrorIs(t, err, handlerErr)
+					}
+					if enabled {
+						got := takeCompletion(t, reports, operation)
+						assert.Equal(t, http.StatusServiceUnavailable, got.HTTPStatus)
+						assert.ErrorIs(t, got.Err, handlerErr)
+					}
+					assert.Zero(t, body.reads.Load())
+					assert.Equal(t, int32(1), body.closes.Load())
+					assertNoCompletion(t, reports)
+				})
+			}
+		}
+	}
+}
+
+type streamCloseBody struct {
+	io.Reader
+	closing chan struct{}
+	release chan struct{}
+}
+
+func (b *streamCloseBody) Close() error {
+	close(b.closing)
+	<-b.release
+	return nil
+}
+
+func TestStreamBodyClosesBeforeEventsChannel(t *testing.T) {
+	for _, subscribe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resubscribe=%t", subscribe), func(t *testing.T) {
+			body := &streamCloseBody{
+				Reader:  strings.NewReader(""),
+				closing: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(body.release) }) }
+			defer release()
+			c, reports := observedClient(t, protocol.ProtocolBindingJSONRPC, reply(http.StatusOK, protocol.MediaTypeEventStream, body))
+			var events <-chan protocol.StreamResponse
+			var err error
+			if subscribe {
+				events, err = c.ResubscribeTask(context.Background(), protocol.TaskIDParams{ID: "task"})
+			} else {
+				events, err = c.StreamMessage(context.Background(), protocol.SendMessageParams{})
+			}
+			require.NoError(t, err)
+			select {
+			case <-body.closing:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the response body did not start closing")
+			}
+			select {
+			case <-events:
+				t.Error("the event channel closed before the response body")
+			default:
+			}
+			release()
+			require.Empty(t, drainStream(t, events))
+			if !subscribe {
+				assert.ErrorIs(t, takeCompletion(t, reports, protocol.MethodMessageStream).Err, client.ErrIncompleteStream)
+			}
 			assertNoCompletion(t, reports)
 		})
 	}
@@ -355,6 +507,7 @@ func TestCallObserverRejectsMalformedDirectMessages(t *testing.T) {
 		"user role":         `{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hello"}]}}`,
 		"unspecified role":  `{"message":{"messageId":"m","role":"ROLE_UNSPECIFIED","parts":[{"text":"hello"}]}}`,
 		"missing parts":     `{"message":{"messageId":"m","role":"ROLE_AGENT"}}`,
+		"null parts":        `{"message":{"messageId":"m","role":"ROLE_AGENT","parts":null}}`,
 		"empty parts":       `{"message":{"messageId":"m","role":"ROLE_AGENT","parts":[]}}`,
 		"null part":         `{"message":{"messageId":"m","role":"ROLE_AGENT","parts":[null]}}`,
 	} {
@@ -481,6 +634,77 @@ func TestCallObserverRejectsInvalidDirectMessages(t *testing.T) {
 			assert.ErrorIs(t, got.Err, io.ErrUnexpectedEOF)
 			assertNoCompletion(t, reports)
 		})
+	}
+}
+
+type cancelBlockingBody struct {
+	reading chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	closes  atomic.Int32
+}
+
+func (b *cancelBlockingBody) Read([]byte) (int, error) {
+	close(b.reading)
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *cancelBlockingBody) unblock() {
+	b.once.Do(func() { close(b.closed) })
+}
+
+func (b *cancelBlockingBody) Close() error {
+	b.closes.Add(1)
+	b.unblock()
+	return nil
+}
+
+func TestStreamCancellationClosesCustomResponseBody(t *testing.T) {
+	for _, binding := range bindings {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("%s/status=%d", binding, status), func(t *testing.T) {
+				body := &cancelBlockingBody{reading: make(chan struct{}), closed: make(chan struct{})}
+				t.Cleanup(body.unblock)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				c, reports := observedClient(t, binding, reply(status, protocol.MediaTypeEventStream, body))
+				type streamResult struct {
+					events <-chan protocol.StreamResponse
+					err    error
+				}
+				result := make(chan streamResult, 1)
+				go func() {
+					events, err := c.StreamMessage(ctx, protocol.SendMessageParams{})
+					result <- streamResult{events: events, err: err}
+				}()
+
+				select {
+				case <-body.reading:
+				case <-time.After(3 * time.Second):
+					t.Fatal("the response body was not read")
+				}
+				cancel()
+
+				select {
+				case returned := <-result:
+					if status == http.StatusOK {
+						require.NoError(t, returned.err)
+						require.Empty(t, drainStream(t, returned.events))
+					} else {
+						require.ErrorIs(t, returned.err, context.Canceled)
+						require.Nil(t, returned.events)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("stream setup did not stop after cancellation")
+				}
+				got := takeCompletion(t, reports, protocol.MethodMessageStream)
+				assert.Equal(t, status, got.HTTPStatus)
+				assert.ErrorIs(t, got.Err, context.Canceled)
+				assert.Equal(t, int32(1), body.closes.Load())
+				assertNoCompletion(t, reports)
+			})
+		}
 	}
 }
 

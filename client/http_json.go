@@ -107,6 +107,9 @@ func (httpJSONBinding) stream(
 		body, readErr := io.ReadAll(resp.Body)
 		call.addError(readErr)
 		_ = resp.Body.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("failed to read HTTP+JSON stream error response: %w", err)
+		}
 		return nil, decodeHTTPJSONError(resp.StatusCode, body)
 	}
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -140,6 +143,7 @@ func (c *A2AClient) sendHTTPJSONStream(
 	if resp == nil || resp.Body == nil {
 		return nil, fmt.Errorf("HTTP+JSON stream request returned an unexpected nil response")
 	}
+	resp.Body = newCancelStreamBody(ctx, resp.Body)
 	return resp, nil
 }
 
