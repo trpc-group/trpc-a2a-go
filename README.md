@@ -24,6 +24,7 @@ tRPC AI ecosystem
 ## Table of Contents
 
 - [Quick Start](#quick-start)
+- [Client Call Completion](#client-call-completion)
 - [Examples](#examples)
   - [Simple Example](#1-simple-example-examplessimple)
   - [Streaming Examples](#2-streaming-examples-examplesstreaming)
@@ -76,6 +77,53 @@ go run main.go --no-stream
 # Use a specific session ID
 go run main.go --session "your-session-id"
 ```
+
+## Client Call Completion
+
+Pass `client.WithCallCompletionCallback` to `client.NewA2AClient` with a
+`func(context.Context, client.CallCompletion)`. The callback runs once for
+each `SendMessage` (`message/send`) or `StreamMessage` (`message/stream`)
+call, including request and stream setup failures. It is disabled by default.
+Agent Card requests, task queries, and resubscriptions generate no callbacks.
+
+`CallCompletion` reports the operation, the HTTP status of the response the
+request handler returned for the Send (zero without a response), result kind,
+last task state, error, completion time, and duration.
+Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
+`Err`. A `submitted` task from a nonblocking call is a snapshot. Use
+`errors.As` for `*client.JSONRPCError` or `net.Error` and
+`errors.Is` for cancellation, `client.ErrIncompleteStream`, and
+`client.ErrInvalidDirectMessage`.
+JSON-RPC errors shared with the caller are copied for the callback. A copy
+keeps JSON-compatible error data and omits data that cannot be copied.
+JSON numbers in the copy's `Data` use `json.Number`.
+
+`HTTPStatus` comes from the response the `HTTPReqHandler` returns for the Send,
+so it reflects handler retries and redirects. A custom handler that converts a
+non-2xx Send response into an error should return the Send response together
+with the error (`return response, err`). When the handler returns no response,
+`HTTPStatus` is zero and the original error is kept. When the handler returns
+an error, it is responsible for closing any response body it still owns. The
+client uses an accompanying response only for status metadata. When the
+handler returns a response with a nil error, the client owns and closes its
+body.
+
+A v0.2.x task stream is reported when the client decodes a status update with
+`final: true`, a terminal state (including `unknown`), or a state waiting for
+input or authentication. A direct Message stream completes when the stream ends
+cleanly after exactly one valid agent message. Direct messages may omit parts
+or use an empty array. A metadata-only reply can also use `parts: null` when
+its metadata is non-empty, as produced by legacy agents. Other direct replies
+with explicit `parts: null` report `ErrInvalidDirectMessage` in the callback
+while the SDK still returns or delivers the decoded message. Message frames
+that arrive alongside Task events, such as streamed chunks, do not invalidate
+the Task result. A later task round end can still complete a call with a
+skipped frame error in `StreamEventError`.
+Observation does not change how a stream reads or delivers events: frames are
+handed to the consumer channel in order, slow consumers apply backpressure, and
+a caller cancellation or HTTP client timeout can stop the stream before the
+round end is observed. Callbacks must be safe for concurrent use and return
+promptly.
 
 ## Examples
 

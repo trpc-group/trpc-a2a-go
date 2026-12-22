@@ -20,8 +20,18 @@ type Option func(*A2AClient)
 
 // HTTPReqHandler is a custom HTTP request handler for a2a client.
 //
-// For streaming requests, the returned response body (including error responses)
-// must support Close being called concurrently with Read. Close must unblock a
+// When Handle returns an error, the handler is responsible for closing any
+// response body it still owns. A response returned with an error provides
+// status metadata only, and the client leaves its body untouched. When Handle
+// returns a response with a nil error, the client takes ownership of the body.
+//
+// Call completion observation reports HTTPStatus from the response this
+// handler returns for a send request (message/send or message/stream), even
+// when the response accompanies an error. When the handler returns no
+// response, HTTPStatus is zero and the original error is kept.
+//
+// For streaming requests, a response body returned with a nil error must
+// support Close being called concurrently with Read. Close must unblock a
 // pending Read so that request cancellation can finish. Handlers and middleware
 // that wrap response bodies must preserve these properties; implementing
 // io.ReadCloser alone, such as io.NopCloser around a blocking reader, is not enough.
@@ -166,6 +176,21 @@ func WithHTTPReqHandler(handler HTTPReqHandler) Option {
 func WithMiddleware(middlewares ...Middleware) Option {
 	return func(c *A2AClient) {
 		c.middlewares = append(c.middlewares, middlewares...)
+	}
+}
+
+// WithCallCompletionCallback reports one observation per SendMessage or
+// StreamMessage call. A nil callback disables observation (the default).
+//
+// The callback runs inline in the caller for unary calls and stream setup
+// failures, or in the SSE reader for established streams. The reader reports
+// a Task round end before handing the corresponding event to the caller.
+// The callback must be safe for concurrent use and return promptly without
+// waiting for stream events. Agent Card lookup, task operations, and
+// resubscription do not generate observations.
+func WithCallCompletionCallback(callback func(context.Context, CallCompletion)) Option {
+	return func(c *A2AClient) {
+		c.callCompletionCallback = callback
 	}
 }
 
