@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>trpc-a2a-go/v3 Hello World 可视化控制台</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --panel: #ffffff;
+      --panel-2: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --green: #16a34a;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: linear-gradient(180deg, #ffffff 0%, var(--bg) 100%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .cmd-hint {
+      background: #f1f5f9;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #1e293b;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 18px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--accent-soft);
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+    .badge.green { background: var(--green-soft); color: #15803d; border-color: #bbf7d0; }
+    .badge.amber { background: var(--amber-soft); color: #b45309; border-color: #fde68a; }
+    .badge.red { background: var(--red-soft); color: #b91c1c; border-color: #fecaca; }
+    .badge.purple { background: var(--purple-soft); color: #6d28d9; border-color: #ddd6fe; }
+
+    /* Architecture Diagram */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.2fr 1.15fr 0.2fr 1.1fr 0.2fr 1.25fr;
+      align-items: center;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 6px 2px;
+    }
+    .arch-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .node {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      transition: all 0.22s ease;
+    }
+    .node.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+      background: #eff6ff;
+    }
+    .node.active-green {
+      border-color: var(--green);
+      box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.14);
+      background: #ecfdf5;
+    }
+    .node.active-amber {
+      border-color: var(--amber);
+      box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.14);
+      background: #fffbeb;
+    }
+    .node.active-red {
+      border-color: var(--red);
+      box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.14);
+      background: #fef2f2;
+    }
+    .node-label {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 3px;
+      color: var(--text);
+    }
+    .node-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: var(--mono);
+      word-break: break-all;
+    }
+    .arrow {
+      text-align: center;
+      color: #94a3b8;
+      font-size: 18px;
+      user-select: none;
+    }
+
+    /* Controls */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.05fr 1fr;
+      gap: 18px;
+    }
+    @media (max-width: 960px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .arch-grid { grid-template-columns: 1fr; }
+      .arrow { transform: rotate(90deg); }
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12.5px;
+      color: var(--muted);
+      flex: 1;
+      min-width: 180px;
+    }
+    input[type="text"], textarea, select {
+      width: 100%;
+      background: #ffffff;
+      color: var(--text);
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 13px;
+      font-family: var(--mono);
+      outline: none;
+    }
+    input[type="text"]:focus, textarea:focus, select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    button {
+      background: #ffffff;
+      color: var(--text);
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #f8fafc;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #1d4ed8;
+      border-color: #1d4ed8;
+    }
+    button.danger {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #b91c1c;
+    }
+    button.danger:hover:not(:disabled) {
+      background: #fee2e2;
+      border-color: #fca5a5;
+    }
+    .segmented {
+      display: inline-flex;
+      background: #f1f5f9;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .segmented button.selected {
+      background: #ffffff;
+      color: var(--accent);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+
+    /* Task State Machine */
+    .states {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .state-pill {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--panel-2);
+    }
+    .state-pill.on-submitted { border-color: #93c5fd; color: #1d4ed8; background: var(--accent-soft); }
+    .state-pill.on-working { border-color: #fcd34d; color: #b45309; background: var(--amber-soft); }
+    .state-pill.on-completed { border-color: #86efac; color: #15803d; background: var(--green-soft); }
+    .state-pill.on-canceled { border-color: #fca5a5; color: #b91c1c; background: var(--red-soft); }
+
+    .output-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #1e293b;
+      min-height: 92px;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .log-list {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      height: 330px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .log-item {
+      border-left: 3px solid var(--accent);
+      background: #ffffff;
+      border-top: 1px solid #eef2f7;
+      border-right: 1px solid #eef2f7;
+      border-bottom: 1px solid #eef2f7;
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #1e293b;
+    }
+    .log-item.rest { border-left-color: var(--purple); }
+    .log-item.err { border-left-color: var(--red); }
+    .log-item.ok { border-left-color: var(--green); }
+    .log-meta {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+      margin-bottom: 4px;
+      font-size: 11px;
+    }
+    .muted { color: var(--muted); font-size: 12.5px; }
+    code.inline {
+      background: var(--accent-soft);
+      color: #1d4ed8;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>trpc-a2a-go/v3 Hello World 可视化控制台</h1>
+        <p class="subtitle">直观查看 Agent Card 服务发现、JSON-RPC / REST 双协议共享同一 RequestHandler，以及 Message 与流式 Task 两条执行路径。</p>
+      </div>
+      <div class="cmd-hint">
+        GOTOOLCHAIN=go1.25.0 go run ./examples/helloworld/server -cors -chapter-delay 2s
+      </div>
+    </header>
+
+    <!-- 1. Live Architecture Map -->
+    <section class="card">
+      <div class="card-title">
+        <span>1. 实时架构链路图（执行请求时会高亮对应模块）</span>
+        <div class="row" style="margin:0;">
+          <button id="btnSimMsg" title="无需启动后端，动画演示短消息路径">离线模拟：短消息</button>
+          <button id="btnSimTask" title="无需启动后端，动画演示流式 Task + 跨协议查询">离线模拟：流式 Task</button>
+        </div>
+      </div>
+
+      <div class="arch-grid">
+        <div class="arch-col">
+          <div class="node" id="node-client">
+            <div class="node-label">调用方（本页面 / a2aclient）</div>
+            <div class="node-sub">1. GET /.well-known/agent-card.json<br/>2. 按 SupportedInterfaces 选协议</div>
+          </div>
+        </div>
+
+        <div class="arrow">→</div>
+
+        <div class="arch-col">
+          <div class="node" id="node-card">
+            <div class="node-label">Agent Card 名片</div>
+            <div class="node-sub">/.well-known/agent-card.json</div>
+          </div>
+          <div class="node" id="node-rpc">
+            <div class="node-label">JSON-RPC 绑定</div>
+            <div class="node-sub">POST /invoke (+ wrapCORS)</div>
+          </div>
+          <div class="node" id="node-rest">
+            <div class="node-label">REST (HTTP+JSON) 绑定</div>
+            <div class="node-sub">POST /message:* &amp; /tasks/*</div>
+          </div>
+        </div>
+
+        <div class="arrow">→</div>
+
+        <div class="arch-col">
+          <div class="node" id="node-handler">
+            <div class="node-label">唯一共享 RequestHandler</div>
+            <div class="node-sub">a2asrv.NewHandler(exec)<br/>内存 TaskStore / EventQueue</div>
+          </div>
+        </div>
+
+        <div class="arrow">→</div>
+
+        <div class="arch-col">
+          <div class="node" id="node-msg">
+            <div class="node-label">路径 A：直接返回 Message</div>
+            <div class="node-sub">非 "manual:" 前缀 → 不创建 Task</div>
+          </div>
+          <div class="node" id="node-task">
+            <div class="node-label">路径 B：流式 Task + Artifact</div>
+            <div class="node-sub">"manual: Ch1 | Ch2" → 分章推送 &amp; 可查询/取消</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Discovery + Request Console -->
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-title">
+          <span>2. 实时请求控制台</span>
+          <span class="badge" id="connStatus">未连接（请先启动带 -cors 的 server）</span>
+        </div>
+
+        <div class="row">
+          <label class="field">
+            <span>服务端基址</span>
+            <input type="text" id="baseUrl" value="http://127.0.0.1:8080" />
+          </label>
+          <button class="primary" id="btnDiscover" style="margin-top:18px;">发现 Agent Card</button>
+        </div>
+
+        <div id="cardSummary" class="muted" style="margin-bottom:12px;">
+          提示：点击“发现 Agent Card”会自动读取服务端声明的 JSON-RPC 与 REST 接口地址。
+        </div>
+
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <span class="muted" style="display:block; margin-bottom:5px;">选择发送协议（可中途切换验证跨绑定共享同一 Task）</span>
+            <div class="segmented" id="protoSwitch">
+              <button data-proto="jsonrpc" class="selected">JSON-RPC (/invoke)</button>
+              <button data-proto="rest">REST (HTTP+JSON)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row">
+          <label class="field">
+            <span>输入消息（无前缀返回 Message；<code class="inline">manual: ...</code> 创建流式 Task）</span>
+            <input type="text" id="promptInput" value="manual: Chapter 1 | Chapter 2 | Chapter 3" />
+          </label>
+        </div>
+
+        <div class="row">
+          <button id="btnPresetShort">填入短消息</button>
+          <button id="btnPresetManual">填入手册任务</button>
+          <button class="primary" id="btnSend">阻塞 SendMessage</button>
+          <button class="primary" id="btnStream">流式 SendStreamingMessage</button>
+        </div>
+
+        <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;" />
+
+        <div class="row">
+          <label class="field">
+            <span>当前 Task ID（可先用 JSON-RPC 创建，再切到 REST 点查询/订阅/取消）</span>
+            <input type="text" id="taskIdInput" placeholder="发起 manual: 任务后自动填入" />
+          </label>
+        </div>
+        <div class="row" style="margin-bottom:0;">
+          <button id="btnGetTask">GetTask 查询快照</button>
+          <button id="btnSubscribe">SubscribeToTask 订阅流</button>
+          <button class="danger" id="btnCancel">CancelTask 取消任务</button>
+        </div>
+      </section>
+
+      <!-- 3. Task State & Artifact Reassembly -->
+      <section class="card">
+        <div class="card-title">
+          <span>3. Task 状态机与 Artifact 增量重组</span>
+          <span class="badge purple" id="activeBindingBadge">当前协议: JSON-RPC</span>
+        </div>
+
+        <div class="states">
+          <span class="state-pill" id="st-submitted">SUBMITTED</span>
+          <span class="state-pill" id="st-working">WORKING</span>
+          <span class="state-pill" id="st-completed">COMPLETED</span>
+          <span class="state-pill" id="st-canceled">CANCELED</span>
+        </div>
+
+        <div class="muted" style="margin-bottom:6px;">Message 回复 / Artifact 重组结果：</div>
+        <div class="output-box" id="resultBox">等待请求...</div>
+
+        <div class="muted" style="margin:12px 0 6px;">协议报文与 SSE 原始帧时间线：</div>
+        <div class="log-list" id="wireLogs"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    const state = {
+      protocol: "jsonrpc",
+      jsonrpcURL: "http://127.0.0.1:8080/invoke",
+      restBaseURL: "http://127.0.0.1:8080",
+      rpcSeq: 1,
+      artifactChunks: [],
+      artifactID: "",
+      activeAbort: null,
+    };
+
+    function clearNodeHighlights() {
+      ["node-client", "node-card", "node-rpc", "node-rest", "node-handler", "node-msg", "node-task"]
+        .forEach((id) => {
+          const el = $(id);
+          el.classList.remove("active", "active-green", "active-amber", "active-red");
+        });
+    }
+
+    function highlightNodes(ids, cls = "active") {
+      clearNodeHighlights();
+      ids.forEach((id) => $(id).classList.add(cls));
+    }
+
+    function setTaskStatePill(taskState) {
+      ["st-submitted", "st-working", "st-completed", "st-canceled"].forEach((id) => {
+        $(id).className = "state-pill";
+      });
+      if (taskState === "TASK_STATE_SUBMITTED") $("st-submitted").classList.add("on-submitted");
+      if (taskState === "TASK_STATE_WORKING") $("st-working").classList.add("on-working");
+      if (taskState === "TASK_STATE_COMPLETED") $("st-completed").classList.add("on-completed");
+      if (taskState === "TASK_STATE_CANCELED") $("st-canceled").classList.add("on-canceled");
+    }
+
+    function appendWireLog(title, payload, kind = "") {
+      const box = $("wireLogs");
+      const item = document.createElement("div");
+      item.className = "log-item " + kind;
+      const now = new Date().toLocaleTimeString();
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+      item.innerHTML = `<div class="log-meta"><span>${escapeHTML(title)}</span><span>${now}</span></div><div>${escapeHTML(text)}</div>`;
+      box.prepend(item);
+    }
+
+    function escapeHTML(s) {
+      return String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function extractPartsText(parts) {
+      if (!Array.isArray(parts)) return "";
+      return parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+    }
+
+    function nextID() {
+      return String(state.rpcSeq++);
+    }
+
+    function formatFetchError(err) {
+      const msg = err?.message || String(err);
+      if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(msg)) {
+        return `${msg}\n排查提示：\n1. 若“发现 Agent Card”成功但发消息失败，通常是因为服务端未加 -cors 参数（Agent Card 自带 CORS，但 JSON-RPC/REST 需要 -cors）；\n2. 确认服务端已启动且地址可达；\n3. 可按 F12 打开浏览器 Console / Network 查看详细拦截原因。`;
+      }
+      return msg;
+    }
+
+    async function readHTTPError(resp) {
+      try {
+        const data = await resp.json();
+        return data?.error?.message || `HTTP ${resp.status}`;
+      } catch {
+        return `HTTP ${resp.status}`;
+      }
+    }
+
+    function baseRoot() {
+      return $("baseUrl").value.trim().replace(/\/+$/, "");
+    }
+
+    function resetResult(msg) {
+      state.artifactChunks = [];
+      state.artifactID = "";
+      $("resultBox").textContent = msg;
+      setTaskStatePill("");
+    }
+
+    function renderArtifactBox(extraLine = "") {
+      const lines = [];
+      if (state.artifactID) lines.push(`Artifact ID: ${state.artifactID}`);
+      if (state.artifactChunks.length > 0) {
+        lines.push(`已接收分块 (${state.artifactChunks.length}):`);
+        state.artifactChunks.forEach((c, idx) => lines.push(`  [${idx + 1}] ${c}`));
+        lines.push(`合并全文: ${state.artifactChunks.join(" ")}`);
+      }
+      if (extraLine) lines.push(extraLine);
+      $("resultBox").textContent = lines.join("\n");
+    }
+
+    function handleStreamEvent(ev) {
+      if (!ev || typeof ev !== "object") return;
+      if (ev.message) {
+        highlightNodes(["node-client", state.protocol === "jsonrpc" ? "node-rpc" : "node-rest", "node-handler", "node-msg"], "active-green");
+        $("resultBox").textContent = `Direct Message:\n${extractPartsText(ev.message.parts)}`;
+        return;
+      }
+      if (ev.task) {
+        const tk = ev.task;
+        $("taskIdInput").value = tk.id;
+        setTaskStatePill(tk.status?.state);
+        if (Array.isArray(tk.artifacts) && tk.artifacts.length > 0) {
+          state.artifactID = tk.artifacts[0].artifactId || "";
+          state.artifactChunks = (tk.artifacts[0].parts || []).map((p) => p.text || "");
+          renderArtifactBox(`Task 快照状态: ${tk.status?.state}`);
+        } else {
+          $("resultBox").textContent = `Task 已建立: ${tk.id}\n当前状态: ${tk.status?.state}`;
+        }
+        return;
+      }
+      if (ev.statusUpdate) {
+        const st = ev.statusUpdate.status?.state;
+        $("taskIdInput").value = ev.statusUpdate.taskId || $("taskIdInput").value;
+        setTaskStatePill(st);
+        const cls = st === "TASK_STATE_COMPLETED" ? "active-green" : st === "TASK_STATE_CANCELED" ? "active-red" : "active-amber";
+        highlightNodes(["node-client", state.protocol === "jsonrpc" ? "node-rpc" : "node-rest", "node-handler", "node-task"], cls);
+        renderArtifactBox(`状态更新: ${st}`);
+        return;
+      }
+      if (ev.artifactUpdate) {
+        const au = ev.artifactUpdate;
+        const art = au.artifact || {};
+        if (!au.append || !state.artifactID) {
+          state.artifactID = art.artifactId || "";
+          state.artifactChunks = [extractPartsText(art.parts)];
+        } else {
+          state.artifactChunks.push(extractPartsText(art.parts));
+        }
+        highlightNodes(["node-client", state.protocol === "jsonrpc" ? "node-rpc" : "node-rest", "node-handler", "node-task"], "active-amber");
+        renderArtifactBox();
+      }
+    }
+
+    async function readSSEStream(resp, isJSONRPC) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() || "";
+        for (const raw of events) {
+          for (const line of raw.split(/\r?\n/)) {
+            if (line.startsWith(":")) {
+              appendWireLog("SSE Keep-Alive", line, state.protocol === "rest" ? "rest" : "");
+              continue;
+            }
+            if (!line.startsWith("data:")) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr) continue;
+            const frame = JSON.parse(dataStr);
+            appendWireLog(`SSE 帧 (${state.protocol.toUpperCase()})`, frame, state.protocol === "rest" ? "rest" : "");
+            if (isJSONRPC) {
+              if (frame.error) throw new Error(`${frame.error.code}: ${frame.error.message}`);
+              handleStreamEvent(frame.result);
+            } else {
+              if (frame.error) throw new Error(`${frame.error.code}: ${frame.error.message}`);
+              handleStreamEvent(frame);
+            }
+          }
+        }
+      }
+    }
+
+    // Button handlers
+    $("protoSwitch").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-proto]");
+      if (!btn) return;
+      state.protocol = btn.dataset.proto;
+      $("protoSwitch").querySelectorAll("button").forEach((b) => b.classList.remove("selected"));
+      btn.classList.add("selected");
+      $("activeBindingBadge").textContent = state.protocol === "jsonrpc" ? "当前协议: JSON-RPC" : "当前协议: REST (HTTP+JSON)";
+    });
+
+    $("btnPresetShort").onclick = () => { $("promptInput").value = "Hello A2A"; };
+    $("btnPresetManual").onclick = () => { $("promptInput").value = "manual: Chapter 1 | Chapter 2 | Chapter 3"; };
+
+    $("btnDiscover").onclick = async () => {
+      const url = baseRoot() + "/.well-known/agent-card.json";
+      highlightNodes(["node-client", "node-card"], "active");
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const card = await resp.json();
+        appendWireLog("GET /.well-known/agent-card.json", card, "ok");
+        const ifaces = card.supportedInterfaces || [];
+        const rpcIface = ifaces.find((i) => i.protocolBinding === "JSONRPC");
+        const restIface = ifaces.find((i) => i.protocolBinding === "HTTP+JSON");
+        if (rpcIface) state.jsonrpcURL = rpcIface.url;
+        if (restIface) state.restBaseURL = restIface.url.replace(/\/+$/, "");
+
+        $("connStatus").className = "badge green";
+        $("connStatus").textContent = `已发现: ${card.name} v${card.version}`;
+        $("cardSummary").innerHTML = `已发现接口：` + ifaces.map((i) => `<span class="badge">${escapeHTML(i.protocolBinding)}: ${escapeHTML(i.url)}</span>`).join(" ");
+      } catch (err) {
+        const msg = formatFetchError(err);
+        $("connStatus").className = "badge red";
+        $("connStatus").textContent = "连接失败（请检查服务端与 -cors 参数）";
+        $("resultBox").textContent = "发现 Agent Card 失败: " + msg;
+        appendWireLog("发现 Agent Card 失败", msg, "err");
+      }
+    };
+
+    $("btnSend").onclick = async () => {
+      const text = $("promptInput").value;
+      const msg = { messageId: "web-" + Date.now(), role: "ROLE_USER", parts: [{ text }] };
+      resetResult("发送 SendMessage 中...");
+      try {
+        if (state.protocol === "jsonrpc") {
+          highlightNodes(["node-client", "node-rpc", "node-handler"], "active");
+          const body = { jsonrpc: "2.0", id: nextID(), method: "SendMessage", params: { message: msg } };
+          appendWireLog("POST " + state.jsonrpcURL + " (SendMessage)", body);
+          const resp = await fetch(state.jsonrpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await resp.json();
+          appendWireLog("JSON-RPC 响应", data, data.error ? "err" : "ok");
+          if (data.error) throw new Error(data.error.message);
+          handleStreamEvent(data.result);
+        } else {
+          highlightNodes(["node-client", "node-rest", "node-handler"], "active");
+          const url = state.restBaseURL + "/message:send";
+          const body = { message: msg };
+          appendWireLog("POST " + url, body, "rest");
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await resp.json();
+          appendWireLog("REST 响应", data, resp.ok ? "ok" : "err");
+          if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
+          handleStreamEvent(data);
+        }
+      } catch (err) {
+        const msg = formatFetchError(err);
+        $("resultBox").textContent = "错误: " + msg;
+        appendWireLog("SendMessage 错误", msg, "err");
+      }
+    };
+
+    $("btnStream").onclick = async () => {
+      if (state.activeAbort) state.activeAbort.abort();
+      state.activeAbort = new AbortController();
+      const text = $("promptInput").value;
+      const msg = { messageId: "web-" + Date.now(), role: "ROLE_USER", parts: [{ text }] };
+      resetResult("开启 SSE 流式接收中...");
+      try {
+        if (state.protocol === "jsonrpc") {
+          highlightNodes(["node-client", "node-rpc", "node-handler"], "active");
+          const body = { jsonrpc: "2.0", id: nextID(), method: "SendStreamingMessage", params: { message: msg } };
+          appendWireLog("POST " + state.jsonrpcURL + " (SendStreamingMessage)", body);
+          const resp = await fetch(state.jsonrpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: state.activeAbort.signal,
+          });
+          if (!resp.ok) throw new Error(await readHTTPError(resp));
+          await readSSEStream(resp, true);
+        } else {
+          highlightNodes(["node-client", "node-rest", "node-handler"], "active");
+          const url = state.restBaseURL + "/message:stream";
+          const body = { message: msg };
+          appendWireLog("POST " + url, body, "rest");
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: state.activeAbort.signal,
+          });
+          if (!resp.ok) throw new Error(await readHTTPError(resp));
+          await readSSEStream(resp, false);
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          const msg = formatFetchError(err);
+          $("resultBox").textContent = "流式请求错误: " + msg;
+          appendWireLog("流式请求异常", msg, "err");
+        }
+      }
+    };
+
+    $("btnGetTask").onclick = async () => {
+      const id = $("taskIdInput").value.trim();
+      if (!id) return alert("请先发起一个 manual: 任务以获取 Task ID");
+      try {
+        if (state.protocol === "jsonrpc") {
+          highlightNodes(["node-client", "node-rpc", "node-handler", "node-task"], "active");
+          const body = { jsonrpc: "2.0", id: nextID(), method: "GetTask", params: { id } };
+          appendWireLog("POST " + state.jsonrpcURL + " (GetTask)", body);
+          const resp = await fetch(state.jsonrpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await resp.json();
+          appendWireLog("JSON-RPC GetTask 响应", data, data.error ? "err" : "ok");
+          if (data.error) throw new Error(data.error.message);
+          handleStreamEvent({ task: data.result });
+        } else {
+          highlightNodes(["node-client", "node-rest", "node-handler", "node-task"], "active");
+          const url = `${state.restBaseURL}/tasks/${encodeURIComponent(id)}`;
+          appendWireLog("GET " + url, "(query task snapshot)", "rest");
+          const resp = await fetch(url);
+          const data = await resp.json();
+          appendWireLog("REST GetTask 响应", data, resp.ok ? "ok" : "err");
+          if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
+          handleStreamEvent({ task: data });
+        }
+      } catch (err) {
+        const msg = formatFetchError(err);
+        $("resultBox").textContent = "GetTask 错误: " + msg;
+        appendWireLog("GetTask 错误", msg, "err");
+      }
+    };
+
+    $("btnSubscribe").onclick = async () => {
+      const id = $("taskIdInput").value.trim();
+      if (!id) return alert("请先输入或生成一个 Task ID");
+      if (state.activeAbort) state.activeAbort.abort();
+      state.activeAbort = new AbortController();
+      try {
+        if (state.protocol === "jsonrpc") {
+          highlightNodes(["node-client", "node-rpc", "node-handler", "node-task"], "active");
+          const body = { jsonrpc: "2.0", id: nextID(), method: "SubscribeToTask", params: { id } };
+          appendWireLog("POST " + state.jsonrpcURL + " (SubscribeToTask)", body);
+          const resp = await fetch(state.jsonrpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: state.activeAbort.signal,
+          });
+          if (!resp.ok) throw new Error(await readHTTPError(resp));
+          await readSSEStream(resp, true);
+        } else {
+          highlightNodes(["node-client", "node-rest", "node-handler", "node-task"], "active");
+          const url = `${state.restBaseURL}/tasks/${encodeURIComponent(id)}:subscribe`;
+          appendWireLog("POST " + url, "(SSE subscribe)", "rest");
+          const resp = await fetch(url, { method: "POST", signal: state.activeAbort.signal });
+          if (!resp.ok) throw new Error(await readHTTPError(resp));
+          await readSSEStream(resp, false);
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          const msg = formatFetchError(err);
+          $("resultBox").textContent = "SubscribeToTask 错误: " + msg;
+          appendWireLog("SubscribeToTask 错误", msg, "err");
+        }
+      }
+    };
+
+    $("btnCancel").onclick = async () => {
+      const id = $("taskIdInput").value.trim();
+      if (!id) return alert("请先输入或生成一个 Task ID");
+      try {
+        if (state.protocol === "jsonrpc") {
+          highlightNodes(["node-client", "node-rpc", "node-handler", "node-task"], "active-red");
+          const body = { jsonrpc: "2.0", id: nextID(), method: "CancelTask", params: { id } };
+          appendWireLog("POST " + state.jsonrpcURL + " (CancelTask)", body);
+          const resp = await fetch(state.jsonrpcURL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await resp.json();
+          appendWireLog("JSON-RPC CancelTask 响应", data, data.error ? "err" : "ok");
+          if (data.error) throw new Error(data.error.message);
+          handleStreamEvent({ task: data.result });
+        } else {
+          highlightNodes(["node-client", "node-rest", "node-handler", "node-task"], "active-red");
+          const url = `${state.restBaseURL}/tasks/${encodeURIComponent(id)}:cancel`;
+          appendWireLog("POST " + url, "(cancel task)", "rest");
+          const resp = await fetch(url, { method: "POST" });
+          const data = await resp.json();
+          appendWireLog("REST CancelTask 响应", data, resp.ok ? "ok" : "err");
+          if (!resp.ok) throw new Error(data.error?.message || `HTTP ${resp.status}`);
+          handleStreamEvent({ task: data });
+        }
+      } catch (err) {
+        const msg = formatFetchError(err);
+        $("resultBox").textContent = "CancelTask 错误: " + msg;
+        appendWireLog("CancelTask 错误", msg, "err");
+      }
+    };
+
+    // Offline visual simulation (works without backend)
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    $("btnSimMsg").onclick = async () => {
+      resetResult("离线演示：短消息路径...");
+      highlightNodes(["node-client", "node-card"], "active");
+      await sleep(350);
+      highlightNodes(["node-client", "node-rpc", "node-handler", "node-msg"], "active-green");
+      const sim = { message: { role: "ROLE_AGENT", parts: [{ text: "translated: Hello A2A" }] } };
+      appendWireLog("离线模拟 JSON-RPC SendMessage", sim, "ok");
+      handleStreamEvent(sim);
+    };
+
+    $("btnSimTask").onclick = async () => {
+      resetResult("离线演示：流式 Task + 跨协议查询...");
+      const simID = "sim-task-001";
+      highlightNodes(["node-client", "node-rpc", "node-handler", "node-task"], "active");
+      handleStreamEvent({ task: { id: simID, status: { state: "TASK_STATE_SUBMITTED" } } });
+      appendWireLog("离线模拟 [JSON-RPC] Task 创建", { id: simID, state: "TASK_STATE_SUBMITTED" });
+      await sleep(500);
+      handleStreamEvent({ statusUpdate: { taskId: simID, status: { state: "TASK_STATE_WORKING" } } });
+      await sleep(450);
+      handleStreamEvent({ artifactUpdate: { taskId: simID, append: false, artifact: { artifactId: "art-1", parts: [{ text: "translated[Chapter 1]" }] } } });
+      appendWireLog("离线模拟 [JSON-RPC] 第 1 章 (append=false)", { artifactId: "art-1", append: false });
+      await sleep(600);
+      highlightNodes(["node-client", "node-rest", "node-handler", "node-task"], "active-amber");
+      appendWireLog("离线模拟 [切到 REST] GET /tasks/sim-task-001", "看到同一份 WORKING 状态与第 1 章产物", "rest");
+      await sleep(550);
+      handleStreamEvent({ artifactUpdate: { taskId: simID, append: true, artifact: { artifactId: "art-1", parts: [{ text: "translated[Chapter 2]" }] } } });
+      await sleep(450);
+      handleStreamEvent({ statusUpdate: { taskId: simID, status: { state: "TASK_STATE_COMPLETED" } } });
+      appendWireLog("离线模拟完成", { id: simID, state: "TASK_STATE_COMPLETED", parts: 2 }, "ok");
+    };
+  </script>
+</body>
+</html>

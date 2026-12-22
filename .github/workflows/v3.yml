@@ -1,0 +1,64 @@
+name: V3 Check
+
+on:
+  pull_request:
+    paths:
+      - "v3/**"
+      - ".github/workflows/v3.yml"
+  push:
+    paths:
+      - "v3/**"
+      - ".github/workflows/v3.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Go 1.25
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.0"
+          cache-dependency-path: v3/go.sum
+
+      - name: Verify official SDK pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          module=github.com/a2aproject/a2a-go/v2
+          version="$(go list -m -f '{{.Version}}' "$module")"
+          replacement="$(go list -m -f '{{with .Replace}}{{.Path}}@{{.Version}}{{end}}' "$module")"
+          test "$version" = "v2.5.0"
+          test -z "$replacement"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Test with race detector (includes dual-binding conformance & leak checks)
+        run: go test -race ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Check tidy
+        run: go mod tidy -diff
+
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Interop module tests
+        working-directory: v3/tests/interop
+        run: |
+          go test -race ./...
+          go vet ./...
+          go mod tidy -diff
