@@ -12,7 +12,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"trpc.group/trpc-go/trpc-a2a-go/v2/internal/jsonrpc"
@@ -49,7 +48,7 @@ type JSONRPCError = jsonrpc.Error
 // in a failed, rejected, or canceled state is a valid protocol result.
 type CallCompletion struct {
 	Operation  string // The A2A operation name, independent of the binding.
-	HTTPStatus int    // Status of the last Send POST, or zero if it received no response.
+	HTTPStatus int    // Status of the response returned by the handler for this Send, or zero without a response.
 	ResultKind CallResultKind
 	TaskState  protocol.TaskState // Last observed Task state, if any.
 	Err        error              // Final request, response, or stream error, if any.
@@ -80,93 +79,14 @@ func (c *A2AClient) startCall(operation string) *callObservation {
 	}
 }
 
+// handleRequest records the final Send response selected by the handler.
+// This includes responses returned with an error.
 func (c *A2AClient) handleRequest(ctx context.Context, req *http.Request, call *callObservation) (*http.Response, error) {
-	if call == nil || c.httpClient == nil || req.Method != http.MethodPost {
-		return c.httpReqHandler.Handle(ctx, c.httpClient, req)
-	}
-	transport := c.httpClient.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	observed := &sendPostTransport{next: transport, target: req.URL.String()}
-	client := *c.httpClient
-	client.Transport = observed
-	resp, err := c.httpReqHandler.Handle(ctx, &client, req)
-	// The response the handler returns is the final answer to the Send POST,
-	// including after redirects and handler retries. The transport answers for
-	// handlers that report no POST response, such as one that closes a non-2xx
-	// body and returns only an error.
-	if resp != nil && (resp.Request == nil || resp.Request.Method == http.MethodPost) {
+	resp, err := c.httpReqHandler.Handle(ctx, c.httpClient, req)
+	if call != nil && resp != nil {
 		call.result.HTTPStatus = resp.StatusCode
-	} else if status, ok := observed.lastStatus(); ok {
-		call.result.HTTPStatus = status
 	}
 	return resp, err
-}
-
-type sendPostTransport struct {
-	next   http.RoundTripper
-	target string
-
-	mu       sync.Mutex
-	status   int
-	recorded bool
-}
-
-func (t *sendPostTransport) recordStatus(resp *http.Response) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.recorded = true
-	if resp != nil {
-		t.status = resp.StatusCode
-	} else {
-		t.status = 0
-	}
-}
-
-func (t *sendPostTransport) lastStatus() (int, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.status, t.recorded
-}
-
-func (t *sendPostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.next.RoundTrip(req)
-	if t.belongsToSend(req) {
-		t.recordStatus(resp)
-	}
-	return resp, err
-}
-
-// belongsToSend reports whether req is the Send POST or a redirect hop the
-// http.Client created for it. Other requests a custom handler issues through
-// the same client, such as an auxiliary POST, are neither.
-func (t *sendPostTransport) belongsToSend(req *http.Request) bool {
-	if req.Method != http.MethodPost {
-		return false
-	}
-	if req.Response == nil {
-		return req.URL.String() == t.target
-	}
-	// A redirect hop belongs to the Send POST only when its chain leads back
-	// to the target request. An auxiliary POST can be redirected too; its hop
-	// must not replace the Send status.
-	return req.Response.Request != nil && t.belongsToSend(req.Response.Request)
-}
-
-// CancelRequest keeps the pre-Go 1.7 cancellation path working. http.Client
-// calls it on the RoundTripper it was given, which is this wrapper, when the
-// client Timeout expires.
-func (t *sendPostTransport) CancelRequest(req *http.Request) {
-	if canceler, ok := t.next.(interface{ CancelRequest(*http.Request) }); ok {
-		canceler.CancelRequest(req)
-	}
-}
-
-func (t *sendPostTransport) CloseIdleConnections() {
-	if transport, ok := t.next.(interface{ CloseIdleConnections() }); ok {
-		transport.CloseIdleConnections()
-	}
 }
 
 // addError retains an error that the existing request path does not return.
@@ -203,10 +123,12 @@ func (o *callObservation) finishUnary(ctx context.Context, response *protocol.Se
 				err = ErrInvalidDirectMessage
 			}
 		default:
-			err = errors.New("A2A SendMessage response is missing a message or task")
+			if err == nil {
+				err = errors.New("A2A SendMessage response is missing a message or task")
+			}
 		}
 	}
-	o.finish(ctx, err)
+	o.finish(ctx, snapshotProtocolError(err))
 }
 
 func (o *callObservation) pending() bool {

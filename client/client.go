@@ -202,7 +202,7 @@ func (c *A2AClient) StreamMessage(
 	if call != nil {
 		defer func() {
 			if err != nil {
-				call.finish(ctx, err)
+				call.finish(ctx, snapshotProtocolError(err))
 			}
 		}()
 	}
@@ -265,6 +265,7 @@ func (c *A2AClient) sendA2AStreamRequest(
 	if resp == nil || resp.Body == nil {
 		return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: unexpected nil response")
 	}
+	resp.Body = newCancelStreamBody(ctx, resp.Body)
 	// Check for non-success HTTP status codes.
 	// For SSE, a successful setup should result in 200 OK.
 	if resp.StatusCode != http.StatusOK {
@@ -273,6 +274,9 @@ func (c *A2AClient) sendA2AStreamRequest(
 		call.addError(readErr)
 		call.observeJSONRPCError(bodyBytes)
 		_ = resp.Body.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("a2aClient.sendA2AStreamRequest: read error response: %w", err)
+		}
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: unexpected http status %d establishing stream: %s",
 			resp.StatusCode, string(bodyBytes),
@@ -280,7 +284,7 @@ func (c *A2AClient) sendA2AStreamRequest(
 	}
 	// Check if the response is actually an event stream.
 	if !strings.Contains(resp.Header.Get("Content-Type"), protocol.MediaTypeEventStream) {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf(
 			"a2aClient.sendA2AStreamRequest: server did not respond with Content-Type 'text/event-stream', got %s",
 			resp.Header.Get("Content-Type"),
@@ -300,9 +304,9 @@ func (c *A2AClient) processSSEStream(
 	eventsChan chan<- protocol.StreamResponse,
 	call *callObservation,
 ) {
-	// Ensure resources are cleaned up when the goroutine exits.
-	defer resp.Body.Close()
+	// Close the response body before signaling that the event stream ended.
 	defer close(eventsChan)
+	defer func() { _ = resp.Body.Close() }()
 	var streamErr error
 	if call != nil {
 		defer func() { call.finishStream(ctx, streamErr) }()
