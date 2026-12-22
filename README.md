@@ -96,6 +96,7 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 `client.ErrInvalidDirectMessage`.
 JSON-RPC errors shared with the caller are copied for the callback. A copy
 keeps JSON-compatible error data and omits data that cannot be copied.
+JSON numbers in the copy's `Data` use `json.Number`.
 
 `HTTPStatus` comes from the response the `HTTPReqHandler` returns for the Send,
 so it reflects handler retries and redirects. A custom handler that converts a
