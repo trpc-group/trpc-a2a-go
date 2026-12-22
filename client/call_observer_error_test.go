@@ -41,7 +41,8 @@ func TestCallObserverSnapshotsWrappedJSONRPCError(t *testing.T) {
 			const largeNumber = json.Number("1e1000")
 			const originalCode = -32603
 			originalData := map[string]any{"large": largeNumber, "nested": map[string]any{"detail": "remote"}}
-			cause := &client.JSONRPCError{Code: -32602, Message: "cause"}
+			const preciseInteger = json.Number("9007199254740993")
+			cause := &client.JSONRPCError{Code: -32602, Message: "cause", Data: preciseInteger}
 			cause.WithWrappedError(context.DeadlineExceeded)
 			rpcErr := (&client.JSONRPCError{Code: originalCode, Message: "remote failed", Data: originalData}).WithWrappedError(cause)
 			var typedNil *client.JSONRPCError
@@ -77,6 +78,7 @@ func TestCallObserverSnapshotsWrappedJSONRPCError(t *testing.T) {
 			require.Same(t, reportedRPC, classifiedRPC)
 			require.ErrorAs(t, classifiedRPC.Unwrap(), &reportedCause)
 			assert.NotSame(t, cause, reportedCause)
+			assert.Equal(t, preciseInteger, reportedCause.Data)
 			assert.NotSame(t, rpcErr, classifiedRPC)
 
 			reportData, ok := classifiedRPC.Data.(map[string]any)

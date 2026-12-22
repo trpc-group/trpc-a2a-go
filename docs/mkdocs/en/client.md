@@ -114,7 +114,7 @@ context errors, `client.ErrIncompleteStream` and `client.ErrInvalidDirectMessage
 and `errors.As` for `*client.JSONRPCError`, `*taskmanager.Error` on HTTP+JSON, and
 `net.Error` (including `Timeout()`). Protocol errors in completion reports are
 copied so the callback can redact their fields independently of the error
-returned by the call.
+returned by the call. The copy uses `json.Number` for JSON numbers in `Data`.
 
 `HTTPStatus` comes from the final response returned by `HTTPReqHandler`, including
 after retries and redirects. A handler that turns a non-2xx Send response into

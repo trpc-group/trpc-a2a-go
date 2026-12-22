@@ -71,13 +71,9 @@ func copyErrorData(data any) any {
 	if err != nil {
 		return nil
 	}
-	var snapshot any
-	if json.Unmarshal(encoded, &snapshot) == nil {
-		return snapshot
-	}
-	// A custom handler can supply JSON numbers outside the float64 range.
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.UseNumber()
+	var snapshot any
 	if decoder.Decode(&snapshot) != nil {
 		return nil
 	}

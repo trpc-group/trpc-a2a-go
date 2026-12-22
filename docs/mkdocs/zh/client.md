@@ -175,6 +175,7 @@ JSON-RPC 和 HTTP+JSON 下，每次 `SendMessage` 或 `StreamMessage` 调用都�
 context 错误、`client.ErrIncompleteStream` 和 `client.ErrInvalidDirectMessage`，
 通过 `errors.As` 读取 `*client.JSONRPCError`、HTTP+JSON 的 `*taskmanager.Error`，
 以及 `net.Error`（包括 `Timeout()`）。回调收到独立的协议错误副本，可单独脱敏。
+副本 `Data` 中的 JSON 数字使用 `json.Number` 表示。
 
 `HTTPStatus` 取 `HTTPReqHandler` 最终返回的响应状态码，包括重试和重定向后的结果。
 如果 Handler 将非 2xx Send 响应转换成错误，应自行关闭响应体，再返回 `response, err`。
