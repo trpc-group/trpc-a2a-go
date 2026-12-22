@@ -92,7 +92,7 @@ func (c *A2AClient) SendMessage(
 	if call != nil {
 		defer func() {
 			if message != nil || err != nil {
-				call.finishUnary(message, err)
+				call.finish(snapshotProtocolError(err))
 			}
 		}()
 	}
@@ -180,7 +180,7 @@ func (c *A2AClient) StreamMessage(
 	if call != nil {
 		defer func() {
 			if err != nil {
-				call.finish(snapshotError(err))
+				call.finish(snapshotProtocolError(err))
 			}
 		}()
 	}
@@ -353,7 +353,7 @@ func (c *A2AClient) processSSEStream(
 			continue
 		}
 
-		call.observeStreamEvent(event)
+		call.observeStreamEvent(event, eventBytes)
 		log.Debugf("Received event for task %s: %v", reqID, event)
 
 		// Send the deserialized event to the caller's channel.
@@ -433,6 +433,7 @@ func (c *A2AClient) doRequestAndDecodeMessage(
 			"failed to unmarshal rpc result: %w. Raw result: %s", err, string(fullResponse.Result),
 		)
 	}
+	call.observeUnaryResult(messageResp, fullResponse.Result)
 	return messageResp, nil
 }
 

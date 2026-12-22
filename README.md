@@ -94,6 +94,8 @@ Check both `Err` and `TaskState`. A `failed` task may have HTTP 200 and a nil
 `errors.As` for `*client.JSONRPCError` or `net.Error` and
 `errors.Is` for cancellation, `client.ErrIncompleteStream`, and
 `client.ErrInvalidDirectMessage`.
+JSON-RPC errors shared with the caller are copied for the callback. A copy
+keeps JSON-compatible error data and omits data that cannot be copied.
 
 `HTTPStatus` comes from the response the `HTTPReqHandler` returns for the Send,
 so it reflects handler retries and redirects. A custom handler that converts a
@@ -108,10 +110,14 @@ body.
 A v0.2.x task stream is reported when the client decodes a status update with
 `final: true`, a terminal state (including `unknown`), or a state waiting for
 input or authentication. A direct Message stream completes when the stream ends
-cleanly after exactly one valid agent message; message parts may be empty for
-metadata-only messages. Message frames that arrive alongside Task events, such
-as streamed chunks, do not invalidate the Task result. A later task round end
-can still complete a call with a skipped frame error in `StreamEventError`.
+cleanly after exactly one valid agent message. Direct messages may omit parts
+or use an empty array. A metadata-only reply can also use `parts: null` when
+its metadata is non-empty, as produced by legacy agents. Other direct replies
+with explicit `parts: null` report `ErrInvalidDirectMessage` in the callback
+while the SDK still returns or delivers the decoded message. Message frames
+that arrive alongside Task events, such as streamed chunks, do not invalidate
+the Task result. A later task round end can still complete a call with a
+skipped frame error in `StreamEventError`.
 Observation does not change how a stream reads or delivers events: frames are
 handed to the consumer channel in order, slow consumers apply backpressure, and
 a caller cancellation or HTTP client timeout can stop the stream before the

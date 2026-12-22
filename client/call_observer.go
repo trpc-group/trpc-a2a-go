@@ -7,6 +7,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -103,74 +104,6 @@ func (o *callObservation) addError(err error) {
 	}
 }
 
-// snapshotError returns an error for the completion report that does not share
-// mutable JSON-RPC error values with the error returned to the caller. The
-// error text and the rest of the chain stay reachable for errors.Is and
-// errors.As, so wrapper classifications such as net.Error are preserved.
-func snapshotError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if rpc, ok := err.(*JSONRPCError); ok {
-		return cloneJSONRPCError(rpc)
-	}
-	clone := findJSONRPCError(err)
-	if clone == nil {
-		return err
-	}
-	return detachedError{original: err, clone: clone}
-}
-
-// findJSONRPCError returns a detached copy of the first *JSONRPCError in err's
-// chain, or nil when the chain has none.
-func findJSONRPCError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if rpc, ok := err.(*JSONRPCError); ok {
-		return cloneJSONRPCError(rpc)
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range multi.Unwrap() {
-			if clone := findJSONRPCError(child); clone != nil {
-				return clone
-			}
-		}
-		return nil
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return findJSONRPCError(wrapped.Unwrap())
-	}
-	return nil
-}
-
-// detachedError exposes a cloned JSON-RPC error before the original chain so
-// errors.As selects the detached value, while the original chain stays
-// reachable for other classifications and errors.Is.
-type detachedError struct {
-	original error
-	clone    error
-}
-
-func (e detachedError) Error() string   { return e.original.Error() }
-func (e detachedError) Unwrap() []error { return []error{e.clone, e.original} }
-
-func cloneJSONRPCError(err *JSONRPCError) *JSONRPCError {
-	clone := *err
-	if err.Data != nil {
-		if data, marshalErr := json.Marshal(err.Data); marshalErr == nil {
-			var copied interface{}
-			if json.Unmarshal(data, &copied) == nil {
-				clone.Data = copied
-			}
-		}
-	}
-	if inner := err.Unwrap(); inner != nil {
-		clone.WithWrappedError(snapshotError(inner))
-	}
-	return &clone
-}
-
 func (o *callObservation) observeJSONRPCError(body []byte) {
 	if o == nil {
 		return
@@ -181,26 +114,22 @@ func (o *callObservation) observeJSONRPCError(body []byte) {
 	}
 }
 
-func (o *callObservation) finishUnary(response *protocol.MessageResult, err error) {
-	if response != nil {
-		switch result := response.Result.(type) {
-		case *protocol.Task:
-			o.result.ResultKind = CallResultTask
-			o.result.TaskState = result.Status.State
-		case *protocol.Message:
-			o.result.ResultKind = CallResultMessage
-			if err == nil && !validDirectMessage(result) {
-				err = ErrInvalidDirectMessage
-			}
-		default:
-			if err == nil {
-				err = errors.New("A2A SendMessage response is missing a message or task")
-			}
-		}
+func (o *callObservation) observeUnaryResult(response *protocol.MessageResult, rawResult json.RawMessage) {
+	if o == nil {
+		return
 	}
-	// Detach JSON-RPC error values from the error chain returned to the caller
-	// so a callback that redacts the report cannot alter SendMessage's result.
-	o.finish(snapshotError(err))
+	switch result := response.Result.(type) {
+	case *protocol.Task:
+		o.result.ResultKind = CallResultTask
+		o.result.TaskState = result.Status.State
+	case *protocol.Message:
+		o.result.ResultKind = CallResultMessage
+		if !validDirectMessage(result, rawResult, false) {
+			o.addError(ErrInvalidDirectMessage)
+		}
+	default:
+		o.addError(errors.New("A2A SendMessage response is missing a message or task"))
+	}
 }
 
 func (o *callObservation) pending() bool {
@@ -213,7 +142,7 @@ func (o *callObservation) skipStreamEvent(err error) {
 	}
 }
 
-func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEvent) {
+func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEvent, rawEvent []byte) {
 	if !o.pending() {
 		return
 	}
@@ -221,7 +150,7 @@ func (o *callObservation) observeStreamEvent(event protocol.StreamingMessageEven
 	switch result := event.Result.(type) {
 	case *protocol.Message:
 		o.messages++
-		if !validDirectMessage(result) {
+		if !o.sawTask && !o.invalidMessage && !validDirectMessage(result, rawEvent, true) {
 			o.invalidMessage = true
 		}
 		if !o.sawTask && o.result.ResultKind == CallResultNone {
@@ -292,11 +221,15 @@ func (o *callObservation) finishStream(err error, roundEnded bool) {
 }
 
 // validDirectMessage reports whether a direct reply carries the required A2A
-// Message fields: a non-empty messageId and the agent role. Parts may be
+// Message fields: a non-empty messageId and the agent role. Parts can be
 // empty for metadata-only messages.
-func validDirectMessage(message *protocol.Message) bool {
+func validDirectMessage(message *protocol.Message, raw []byte, streaming bool) bool {
 	if message == nil || message.MessageID == "" || message.Role != protocol.MessageRoleAgent {
 		return false
+	}
+	if len(message.Parts) == 0 {
+		// Legacy agents can marshal nil Parts as null for metadata-only replies.
+		return len(message.Metadata) > 0 || !hasNullMessageParts(raw, streaming)
 	}
 	for _, part := range message.Parts {
 		if part == nil {
@@ -304,6 +237,25 @@ func validDirectMessage(message *protocol.Message) bool {
 		}
 	}
 	return true
+}
+
+// hasNullMessageParts checks the wire value because Message.UnmarshalJSON
+// normalizes an omitted, empty, or null parts field to an empty slice.
+func hasNullMessageParts(raw []byte, streaming bool) bool {
+	if streaming {
+		// StreamingMessageEvent also accepts a legacy Result wrapper after
+		// the JSON-RPC envelope, if any, has been removed.
+		var event struct {
+			Result json.RawMessage `json:"Result"`
+		}
+		if json.Unmarshal(raw, &event) == nil && len(event.Result) > 0 {
+			raw = event.Result
+		}
+	}
+	var message struct {
+		Parts json.RawMessage `json:"parts"`
+	}
+	return json.Unmarshal(raw, &message) == nil && bytes.Equal(message.Parts, []byte("null"))
 }
 
 func (o *callObservation) finish(err error) {

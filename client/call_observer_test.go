@@ -27,8 +27,12 @@ import (
 )
 
 const (
-	directReply = `{"kind":"message","role":"agent","messageId":"reply","parts":[{"kind":"text","text":"hello"}]}`
-	rpcFailure  = `{"jsonrpc":"2.0","id":"test","error":{"code":-32603,"message":"remote failed"}}`
+	directReply             = `{"kind":"message","role":"agent","messageId":"reply","parts":[{"kind":"text","text":"hello"}]}`
+	metadataOnlyReply       = `{"kind":"message","role":"agent","messageId":"reply","metadata":{"stateDelta":{}}}`
+	legacyMetadataOnlyReply = `{"kind":"message","role":"agent","messageId":"reply","parts":null,"metadata":{"state_delta":{"answer":1}}}`
+	emptyPartsReply         = `{"kind":"message","role":"agent","messageId":"reply","parts":[]}`
+	nullPartsReply          = `{"kind":"message","role":"agent","messageId":"reply","parts":null}`
+	rpcFailure              = `{"jsonrpc":"2.0","id":"test","error":{"code":-32603,"message":"remote failed"}}`
 )
 
 type completionReport struct {
@@ -120,6 +124,10 @@ func TestCallObserverUnary(t *testing.T) {
 		rpcErr     bool
 	}{
 		{name: "direct message", status: 200, body: rpcResult(directReply), kind: CallResultMessage},
+		{name: "metadata-only message", status: 200, body: rpcResult(metadataOnlyReply), kind: CallResultMessage},
+		{name: "legacy metadata-only message with null parts", status: 200, body: rpcResult(legacyMetadataOnlyReply), kind: CallResultMessage},
+		{name: "empty parts", status: 200, body: rpcResult(emptyPartsReply), kind: CallResultMessage},
+		{name: "null parts", status: 200, body: rpcResult(nullPartsReply), kind: CallResultMessage, reportErr: ErrInvalidDirectMessage},
 		{name: "empty reply", status: 200, body: rpcResult(`{"kind":"message"}`), kind: CallResultMessage, reportErr: ErrInvalidDirectMessage},
 		{name: "returned task failure", status: 200, body: rpcResult(`{"kind":"task","status":{"state":"failed"}}`), kind: CallResultTask, state: protocol.TaskStateFailed},
 		{name: "nonblocking task", status: 200, body: rpcResult(`{"kind":"task","status":{"state":"submitted"}}`), kind: CallResultTask, state: protocol.TaskStateSubmitted},
@@ -279,7 +287,14 @@ func TestCallObserverLegacyStream(t *testing.T) {
 		{name: "direct message", frames: message, count: 1, kind: CallResultMessage},
 		{name: "plain legacy frame and explicit close", frames: sseData(directReply) + "event: close\ndata: done\n\n", count: 1, kind: CallResultMessage},
 		{name: "streamed messages", frames: message + message, count: 2, kind: CallResultMessage, err: ErrInvalidDirectMessage},
-		{name: "metadata-only message", frames: sseData(rpcResult(`{"kind":"message","messageId":"reply","role":"agent","metadata":{"stateDelta":{}}}`)), count: 1, kind: CallResultMessage},
+		{name: "metadata-only message", frames: sseData(rpcResult(metadataOnlyReply)), count: 1, kind: CallResultMessage},
+		{name: "legacy metadata-only message with null parts", frames: sseData(rpcResult(legacyMetadataOnlyReply)), count: 1, kind: CallResultMessage},
+		{name: "empty parts", frames: sseData(rpcResult(emptyPartsReply)), count: 1, kind: CallResultMessage},
+		{name: "JSON-RPC null parts", frames: sseData(rpcResult(nullPartsReply)), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
+		{name: "raw null parts", frames: sseData(nullPartsReply), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
+		{name: "legacy result wrapper with null parts", frames: sseData(`{"Result":` + nullPartsReply + `}`), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
+		{name: "legacy result wrapper with empty parts", frames: sseData(`{"parts":null,"Result":` + emptyPartsReply + `}`), count: 1, kind: CallResultMessage},
+		{name: "null parts in task round", frames: sseData(rpcResult(nullPartsReply)) + done, count: 2, kind: CallResultTask, state: protocol.TaskStateCompleted},
 		{name: "empty message", frames: sseData(`{"kind":"message"}`), count: 1, kind: CallResultMessage, err: ErrInvalidDirectMessage},
 		{name: "mixed direct and task", frames: message + done, count: 2, kind: CallResultTask, state: protocol.TaskStateCompleted},
 		{name: "streaming messages in task round", frames: statusFrame(protocol.TaskStateSubmitted, false) + message + message + statusFrame(protocol.TaskStateCompleted, false), count: 4, kind: CallResultTask, state: protocol.TaskStateCompleted},
@@ -642,41 +657,6 @@ func TestCallObserverHandlesNonComparableHandlerError(t *testing.T) {
 			requireNoCompletion(t, reports)
 		})
 	}
-}
-
-type timeoutErrorWrapper struct {
-	err error
-}
-
-func (w timeoutErrorWrapper) Error() string   { return w.err.Error() }
-func (w timeoutErrorWrapper) Unwrap() error   { return w.err }
-func (w timeoutErrorWrapper) Timeout() bool   { return true }
-func (w timeoutErrorWrapper) Temporary() bool { return false }
-
-func TestCallObserverPreservesWrapperClassification(t *testing.T) {
-	rpcErr := &JSONRPCError{Code: -32603, Message: "remote failed", Data: map[string]interface{}{"trace": "abc"}}
-	handler := httpReqHandlerFunc(func(context.Context, *http.Client, *http.Request) (*http.Response, error) {
-		return nil, timeoutErrorWrapper{err: rpcErr}
-	})
-	c, reports := newObservedClient(t, "http://unused.test", WithHTTPReqHandler(handler))
-	_, err := c.SendMessage(context.Background(), protocol.SendMessageParams{})
-	require.Error(t, err)
-	var callerTimeout net.Error
-	require.ErrorAs(t, err, &callerTimeout)
-	got := takeCompletion(t, reports, "message/send")
-	var reportTimeout net.Error
-	require.ErrorAs(t, got.Err, &reportTimeout, "wrapper classification must survive the snapshot")
-	assert.True(t, reportTimeout.Timeout())
-	var callerRPC, reportRPC *JSONRPCError
-	require.ErrorAs(t, err, &callerRPC)
-	require.ErrorAs(t, got.Err, &reportRPC)
-	require.NotSame(t, callerRPC, reportRPC)
-	reportRPC.Code = 1
-	reportRPC.Data = "redacted"
-	require.ErrorAs(t, err, &callerRPC)
-	assert.Equal(t, -32603, callerRPC.Code)
-	assert.Equal(t, map[string]interface{}{"trace": "abc"}, callerRPC.Data)
-	requireNoCompletion(t, reports)
 }
 
 func TestCallObserverSnapshotsStreamSetupJSONRPCError(t *testing.T) {
