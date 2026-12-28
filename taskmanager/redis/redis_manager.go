@@ -305,7 +305,18 @@ func NewTaskManager(
 		expiration = time.Millisecond
 	}
 
-	transport := newRedisTaskEventTransport(client, expiration)
+	transport := newRedisTaskEventTransport(client, expiration, options.TaskEventStreamMaxLen)
+	transport.coalesced = options.Persistence.coalesced()
+	// Keep the snapshot's anchor entry until the next full write, including
+	// the interval between XADD and a count-triggered flush.
+	if transport.coalesced && transport.streamMaxLen > 1 {
+		if options.Persistence.MaxBufferedTaskEvents <= 0 {
+			options.Persistence.MaxBufferedTaskEvents = CoalescedTaskPersistenceDefaults().MaxBufferedTaskEvents
+		}
+		if int64(options.Persistence.MaxBufferedTaskEvents) >= transport.streamMaxLen {
+			options.Persistence.MaxBufferedTaskEvents = int(transport.streamMaxLen - 1)
+		}
+	}
 	manager := &TaskManager{
 		processor:              processor,
 		client:                 client,
@@ -424,7 +435,7 @@ func (m *TaskManager) OnGetTask(
 	if err != nil {
 		return nil, err
 	}
-	task, err := m.getTaskInternal(ctx, params.Tenant, owner, params.ID)
+	task, err := m.getTaskForQuery(ctx, params.Tenant, owner, params.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -578,11 +589,7 @@ func (m *TaskManager) afterCancellationCommit(
 	if err := m.ensureTaskIndexed(context.Background(), tenant, owner, taskID); err != nil {
 		log.Warnf("RedisTaskManager: failed to refresh canceled task index for task %s: %v", taskID, err)
 	}
-	if err := m.client.Expire(
-		context.Background(), pushNotificationKey(tenant, owner, taskID), m.expiration,
-	).Err(); err != nil {
-		log.Warnf("RedisTaskManager: failed to refresh canceled task push config for task %s: %v", taskID, err)
-	}
+	m.refreshPushExpiration(context.Background(), tenant, owner, taskID)
 	m.dispatchCanceledTask(newScopedID(tenant, owner, taskID), task)
 	if live := m.liveRun(tenant, owner, taskID); live != nil {
 		_, _ = m.cancelLocalExecution(tenant, owner, taskID, live)
@@ -949,9 +956,9 @@ func (m *TaskManager) OnResubscribe(
 	if err != nil {
 		return nil, err
 	}
-	// The transport loads the Task and event cursor at one atomic boundary. A
-	// concurrent task-event commit is therefore either reflected by both values
-	// or by neither: the snapshot and subsequent read contain no gap or overlap.
+	// The transport loads the Task and the Stream cursor represented by that
+	// snapshot. In coalesced mode, events committed after the last snapshot are
+	// deliberately replayed by the tailer so no update is skipped.
 	task, startID, err := m.eventTransport.LoadTaskAndCursor(ctx, params.Tenant, owner, params.ID)
 	if err != nil {
 		return nil, err
@@ -1225,11 +1232,46 @@ func (m *TaskManager) getConversationHistory(
 	return messages, nil
 }
 
-// getTaskInternal retrieves a task from Redis. A missing key maps to
-// ErrTaskNotFound; any other failure is a storage error and is reported as
-// such — callers that take irreversible actions on not-found (cancel paths)
-// must be able to tell the two apart.
+// getTaskForQuery replays a fixed, committed view on every replica. An old
+// owner's in-memory snapshot must not mask a takeover or a remote cancel.
+func (m *TaskManager) getTaskForQuery(ctx context.Context, tenant, owner, taskID string) (*protocol.Task, error) {
+	if !m.options.Persistence.coalesced() {
+		return m.getPersistedTaskInternal(ctx, tenant, owner, taskID)
+	}
+	if m.options.Persistence.FlushOnGetTask {
+		if err := m.flushPendingSnapshotForTask(ctx, tenant, owner, taskID); err != nil {
+			log.Warnf("RedisTaskManager: flush before get task %s: %v", taskID, err)
+		}
+	}
+	view, err := loadTaskView(ctx, m.client, tenant, owner, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if view.task == nil {
+		return nil, taskmanager.ErrTaskNotFound(taskID)
+	}
+	return view.task, nil
+}
+
+// Internal existence checks do not need to replay the Stream.
 func (m *TaskManager) getTaskInternal(ctx context.Context, tenant, owner, taskID string) (*protocol.Task, error) {
+	if m.options.Persistence.coalesced() {
+		if live := m.liveRun(tenant, owner, taskID); live != nil && live.coalescer != nil {
+			if task := live.coalescer.pendingTask(); task != nil {
+				return task, nil
+			}
+		}
+	}
+	return m.getPersistedTaskInternal(ctx, tenant, owner, taskID)
+}
+
+// getPersistedTaskInternal bypasses the process-local coalesced overlay. It is
+// used when Redis is known to have made an authoritative cross-node decision,
+// such as a cancellation committed after this execution lost ownership.
+func (m *TaskManager) getPersistedTaskInternal(
+	ctx context.Context,
+	tenant, owner, taskID string,
+) (*protocol.Task, error) {
 	taskBytes, err := m.client.Get(ctx, taskKey(tenant, owner, taskID)).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
@@ -1295,9 +1337,7 @@ func (m *TaskManager) commitTaskEvent(
 	// registrations. This key cannot join the atomic script because the existing
 	// push key is in a different Redis Cluster slot; failure here must not turn an
 	// already-committed Task/event pair into a false negative result.
-	if err := m.client.Expire(ctx, pushNotificationKey(tenant, owner, task.ID), m.expiration).Err(); err != nil {
-		log.Warnf("RedisTaskManager: failed to refresh push config expiration for task %s: %v", task.ID, err)
-	}
+	m.refreshPushExpiration(ctx, tenant, owner, task.ID)
 	return nil
 }
 
@@ -1316,18 +1356,67 @@ func (m *TaskManager) commitExecutionTaskEvent(
 	release bool,
 	terminalCanWinCancel bool,
 ) error {
-	if err := m.ensureTaskIndexed(ctx, tenant, owner, task.ID); err != nil {
-		return err
+	return m.commitExecutionTaskEventWithOptions(
+		ctx, tenant, owner, runID, task, event, allowCreate, release, terminalCanWinCancel, taskCommitOptions{},
+	)
+}
+
+func (m *TaskManager) commitExecutionTaskEventWithOptions(
+	ctx context.Context,
+	tenant string,
+	owner string,
+	runID string,
+	task *protocol.Task,
+	event protocol.StreamResponse,
+	allowCreate bool,
+	release bool,
+	terminalCanWinCancel bool,
+	commitOpts taskCommitOptions,
+) error {
+	// Index at creation and state boundaries. The independent lease heartbeat
+	// renews both index TTL and member score during long artifact streams.
+	if allowCreate || event.GetArtifactUpdate() == nil {
+		if err := m.ensureTaskIndexed(ctx, tenant, owner, task.ID); err != nil {
+			return err
+		}
 	}
-	if err := m.executionLease.CommitExecutionTaskEvent(
-		ctx, tenant, owner, runID, task, event, allowCreate, release, terminalCanWinCancel,
-	); err != nil {
-		return err
+	var commitErr error
+	if wc, ok := m.executionLease.(interface {
+		CommitExecutionTaskEventWithOptions(
+			context.Context,
+			string, string,
+			string,
+			*protocol.Task,
+			protocol.StreamResponse,
+			bool, bool, bool,
+			taskCommitOptions,
+		) error
+	}); ok {
+		commitErr = wc.CommitExecutionTaskEventWithOptions(
+			ctx, tenant, owner, runID, task, event, allowCreate, release, terminalCanWinCancel, commitOpts,
+		)
+	} else if taskCommitOptionsEmpty(commitOpts) {
+		commitErr = m.executionLease.CommitExecutionTaskEvent(
+			ctx, tenant, owner, runID, task, event, allowCreate, release, terminalCanWinCancel,
+		)
+	} else {
+		commitErr = m.eventTransport.CommitExecutionTaskEventWithOptions(
+			ctx, tenant, owner, runID, task, event, allowCreate, release, terminalCanWinCancel, commitOpts,
+		)
 	}
-	if err := m.client.Expire(ctx, pushNotificationKey(tenant, owner, task.ID), m.expiration).Err(); err != nil {
-		log.Warnf("RedisTaskManager: failed to refresh push config expiration for task %s: %v", task.ID, err)
+	if commitErr != nil {
+		return commitErr
 	}
+	m.refreshPushExpiration(ctx, tenant, owner, task.ID)
 	return nil
+}
+
+func (m *TaskManager) flushPendingSnapshotForTask(ctx context.Context, tenant, owner, taskID string) error {
+	live := m.liveRun(tenant, owner, taskID)
+	if live == nil || live.coalescer == nil {
+		return nil
+	}
+	return live.coalescer.Flush(ctx)
 }
 
 // refreshTaskLease extends the storage owned by a live execution without
@@ -1341,10 +1430,17 @@ func (m *TaskManager) refreshTaskLease(ctx context.Context, tenant, owner, taskI
 	if err := m.ensureTaskIndexed(ctx, tenant, owner, taskID); err != nil {
 		return err
 	}
+	m.refreshPushExpiration(ctx, tenant, owner, taskID)
+	return nil
+}
+
+func (m *TaskManager) refreshPushExpiration(ctx context.Context, tenant, owner, taskID string) {
+	if !m.pushEnabled {
+		return
+	}
 	if err := m.client.Expire(ctx, pushNotificationKey(tenant, owner, taskID), m.expiration).Err(); err != nil {
 		log.Warnf("RedisTaskManager: failed to refresh push config expiration for task %s: %v", taskID, err)
 	}
-	return nil
 }
 
 // storeTaskWithoutIndex persists the Task after ensureTaskIndexed succeeded.
@@ -1354,14 +1450,17 @@ func (m *TaskManager) storeTaskWithoutIndex(ctx context.Context, tenant, owner s
 	if err != nil {
 		return fmt.Errorf("failed to serialize task: %w", err)
 	}
-	_, err = m.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+	// This direct writer bypasses commitTaskEventScript. Invalidate any
+	// execution's cached state atomically with the replacement snapshot.
+	_, err = m.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, key, taskBytes, m.expiration)
-		pipe.Expire(ctx, pushNotificationKey(tenant, owner, task.ID), m.expiration)
+		pipe.HDel(ctx, executionKey(tenant, owner, task.ID), "task_state")
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("failed to store task: %w", err)
 	}
+	m.refreshPushExpiration(ctx, tenant, owner, task.ID)
 	return nil
 }
 

@@ -24,10 +24,9 @@ import (
 
 // taskEventTransport distributes Task events between Redis TaskManager
 // instances. Cursors are opaque and implementations must preserve event order.
-// CommitTaskEvent and LoadTaskAndCursor provide the atomic boundaries needed so
-// a concurrent Task-changing event is either reflected by the loaded snapshot
-// and cursor or returned by a subsequent ReadAfter call, never lost between the
-// two.
+// Task snapshots carry the Stream cursor they represent. LoadTaskAndCursor plus
+// ReadAfter therefore returns coalesced events after an older snapshot instead
+// of losing them behind the current Stream tail.
 type taskEventTransport interface {
 	// CommitTaskEvent atomically stores a Task snapshot and the event that
 	// produced it. allowCreate is true only for a task's first event; later
@@ -48,8 +47,8 @@ type taskEventTransport interface {
 		taskID string,
 		event protocol.StreamResponse,
 	) error
-	// LoadTaskAndCursor atomically loads the current Task snapshot and current
-	// event cursor. A subscriber reads only events committed after that cursor.
+	// LoadTaskAndCursor atomically loads a Task snapshot and the event cursor
+	// represented by that snapshot. A subscriber replays later events.
 	LoadTaskAndCursor(
 		ctx context.Context,
 		tenant string,
@@ -69,6 +68,25 @@ type taskEventTransport interface {
 	// RefreshTaskLease extends an existing live Task and its event journal. It
 	// must not create a missing Task.
 	RefreshTaskLease(ctx context.Context, tenant string, owner string, taskID string) error
+	// FlushExecutionTaskSnapshot writes a complete Task snapshot and its
+	// represented Stream cursor without appending another event.
+	FlushExecutionTaskSnapshot(
+		ctx context.Context,
+		tenant, owner, runID string,
+		task *protocol.Task,
+		cursor string,
+	) error
+	CommitExecutionTaskEventWithOptions(
+		ctx context.Context,
+		tenant, owner string,
+		runID string,
+		task *protocol.Task,
+		event protocol.StreamResponse,
+		allowCreate bool,
+		release bool,
+		terminalCanWinCancel bool,
+		commitOpts taskCommitOptions,
+	) error
 }
 
 const (
@@ -80,12 +98,53 @@ const (
 	// write safe when go-redis retries after an ambiguous network failure.
 	streamDedupePrefix = "stream-dedupe:"
 	// streamField is the single XADD field carrying the JSON-encoded StreamResponse.
-	streamField = "e"
-	// streamMaxLen caps each task's event stream (XADD MAXLEN ~).
-	streamMaxLen = 10000
+	streamField         = "e"
+	defaultStreamMaxLen = 10000
+	// snapshotCursorPrefix stores the Stream event ID reflected by task:*.
+	snapshotCursorPrefix = "task-snapshot-cursor:"
 	// streamReadCount caps entries returned per read.
 	streamReadCount = 64
 )
+
+// taskCommitOptions controls whether commitTaskEventScript writes the complete
+// Task snapshot together with the event.
+type taskCommitOptions struct {
+	skipTaskSet bool
+	committedID *string // optional output for a buffered artifact
+}
+
+func taskCommitOptionsEmpty(opts taskCommitOptions) bool {
+	return !opts.skipTaskSet
+}
+
+// Only consult the cache after fencing the run. Acquire replaces task_state
+// on every takeover and terminal commits delete the whole execution record.
+// Older executions populate the field once from their persisted snapshot.
+const executionTaskStateLua = `
+local function execution_task_state()
+    local state = redis.call('HGET', KEYS[4], 'task_state')
+    if not state then
+        local task = redis.call('GET', KEYS[1])
+        if not task then return '' end
+        local decoded = cjson.decode(task)
+        state = decoded.status and decoded.status.state or ''
+        redis.call('HSET', KEYS[4], 'task_state', state)
+    end
+    return state
+end
+local function terminal(state)
+    return state == 'TASK_STATE_COMPLETED' or state == 'TASK_STATE_FAILED' or
+           state == 'TASK_STATE_CANCELED' or state == 'TASK_STATE_REJECTED'
+end
+`
+
+const streamTailLua = `
+local function stream_tail()
+    local tail = redis.call('XREVRANGE', KEYS[2], '+', '-', 'COUNT', 1)
+    if #tail == 0 then return '0-0' end
+    return tail[1][1]
+end
+`
 
 // commitTaskEventScript atomically persists a Task snapshot and its event. The
 // stream type is checked before either write because Redis scripts are atomic
@@ -93,7 +152,7 @@ const (
 // error. The task and stream keys share one Redis Cluster slot (see streamKey).
 // The caller supplies the next Task state separately so lease checks do not
 // decode its full snapshot. Calls without that argument retain a decode fallback.
-var commitTaskEventScript = redisclient.NewScript(`
+var commitTaskEventScript = redisclient.NewScript(executionTaskStateLua + streamTailLua + `
 local task_type = redis.call('TYPE', KEYS[1]).ok
 if task_type ~= 'none' and task_type ~= 'string' then
     return redis.error_reply('task has wrong type')
@@ -112,9 +171,18 @@ if execution_type ~= 'none' and execution_type ~= 'hash' then
 end
 local existing = redis.call('ZSCORE', KEYS[3], ARGV[7])
 if existing then
+    -- ZSCORE is a journal sequence, not a Stream ID. Only the latest
+    -- operation can safely recover its ID from the tail on a retry.
+    if ARGV[14] == '1' then
+        if existing ~= redis.call('ZSCORE', KEYS[3], '__seq') then
+            return redis.error_reply('buffered commit superseded')
+        end
+        return stream_tail()
+    end
     return existing
 end
 local next_state = ARGV[13] or ''
+local current_state
 if ARGV[8] ~= '' then
     local current_run = redis.call('HGET', KEYS[4], 'run_id')
     local lease_until = tonumber(redis.call('HGET', KEYS[4], 'lease_until_ms') or '0')
@@ -127,32 +195,35 @@ if ARGV[8] ~= '' then
         local next_task = cjson.decode(ARGV[1])
         next_state = next_task.status and next_task.status.state or ''
     end
-    local next_terminal = next_state == 'TASK_STATE_COMPLETED' or
-        next_state == 'TASK_STATE_FAILED' or next_state == 'TASK_STATE_CANCELED' or
-        next_state == 'TASK_STATE_REJECTED'
+    local next_terminal = terminal(next_state)
     if redis.call('HGET', KEYS[4], 'cancel_requested') == '1' then
         local cancel_terminal = next_state == 'TASK_STATE_CANCELED'
         if not cancel_terminal and (not next_terminal or ARGV[12] ~= '1') then
             return redis.error_reply('EXECUTION_CANCEL_REQUESTED')
         end
     end
-    local current_task = redis.call('GET', KEYS[1])
-    if current_task then
-        local decoded = cjson.decode(current_task)
-        local current_state = decoded.status and decoded.status.state or ''
-        if current_state == 'TASK_STATE_COMPLETED' or current_state == 'TASK_STATE_FAILED' or
-           current_state == 'TASK_STATE_CANCELED' or current_state == 'TASK_STATE_REJECTED' then
-            return redis.error_reply('EXECUTION_STALE')
-        end
+    current_state = execution_task_state()
+    if terminal(current_state) then
+        return redis.error_reply('EXECUTION_STALE')
     end
 end
-if ARGV[6] ~= '1' and redis.call('EXISTS', KEYS[1]) == 0 then
+if ARGV[6] ~= '1' and task_type == 'none' then
     return redis.error_reply('task does not exist')
+end
+-- A pre-cursor snapshot covers the old tail, not the event about to be added.
+if ARGV[14] == '1' and redis.call('EXISTS', KEYS[5]) == 0 then
+    redis.call('SET', KEYS[5], stream_tail(), 'PX', ARGV[5])
 end
 local event_id = redis.call(
     'XADD', KEYS[2], 'MAXLEN', '~', ARGV[3], '*', ARGV[4], ARGV[2]
 )
-redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[5])
+if (ARGV[14] or '') ~= '1' then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[5])
+    redis.call('SET', KEYS[5], event_id, 'PX', ARGV[5])
+else
+    redis.call('PEXPIRE', KEYS[1], ARGV[5])
+    redis.call('PEXPIRE', KEYS[5], ARGV[5])
+end
 redis.call('PEXPIRE', KEYS[2], ARGV[5])
 local sequence = redis.call('ZINCRBY', KEYS[3], 1, '__seq')
 redis.call('ZADD', KEYS[3], sequence, ARGV[7])
@@ -162,10 +233,12 @@ if excess > 0 then
 end
 redis.call('PEXPIRE', KEYS[3], ARGV[5])
 if ARGV[8] ~= '' then
-    if next_state == 'TASK_STATE_COMPLETED' or next_state == 'TASK_STATE_FAILED' or
-       next_state == 'TASK_STATE_CANCELED' or next_state == 'TASK_STATE_REJECTED' then
+    if terminal(next_state) then
         redis.call('DEL', KEYS[4])
-    elseif ARGV[10] == '1' then
+    elseif current_state ~= next_state then
+        redis.call('HSET', KEYS[4], 'task_state', next_state)
+    end
+    if not terminal(next_state) and ARGV[10] == '1' then
         local redis_time = redis.call('TIME')
         local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
         redis.call('HSET', KEYS[4],
@@ -173,14 +246,49 @@ if ARGV[8] ~= '' then
             'lease_until_ms', now_ms + tonumber(ARGV[9]))
         redis.call('PEXPIRE', KEYS[4], ARGV[11])
     end
+elseif execution_type == 'hash' then
+    redis.call('HDEL', KEYS[4], 'task_state')
 end
 return event_id
+`)
+
+// flushTaskSnapshotScript persists a task snapshot without appending a stream event.
+var flushTaskSnapshotScript = redisclient.NewScript(executionTaskStateLua + streamTailLua + `
+local task_type = redis.call('TYPE', KEYS[1]).ok
+if task_type ~= 'none' and task_type ~= 'string' then
+    return redis.error_reply('task has wrong type')
+end
+local execution_type = redis.call('TYPE', KEYS[4]).ok
+if execution_type ~= 'none' and execution_type ~= 'hash' then
+    return redis.error_reply('execution record has wrong type')
+end
+if ARGV[3] ~= '' then
+    local current_run = redis.call('HGET', KEYS[4], 'run_id')
+    local lease_until = tonumber(redis.call('HGET', KEYS[4], 'lease_until_ms') or '0')
+    local redis_time = redis.call('TIME')
+    local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+    if current_run ~= ARGV[3] or lease_until <= now_ms then
+        return redis.error_reply('EXECUTION_STALE')
+    end
+    if task_type == 'none' or terminal(execution_task_state()) then
+        return redis.error_reply('EXECUTION_STALE')
+    end
+end
+local cursor = ARGV[4]
+if cursor ~= stream_tail() then
+    return redis.error_reply('snapshot does not cover stream tail')
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+redis.call('SET', KEYS[5], cursor, 'PX', ARGV[2])
+redis.call('PEXPIRE', KEYS[2], ARGV[2])
+redis.call('PEXPIRE', KEYS[3], ARGV[2])
+return 1
 `)
 
 // appendEventScript persists an event that does not change the Task snapshot.
 // Its TTL is capped to the Task's remaining TTL so an event-only write cannot
 // leave an orphan stream after the Task expires.
-var appendEventScript = redisclient.NewScript(`
+var appendEventScript = redisclient.NewScript(executionTaskStateLua + `
 local task_type = redis.call('TYPE', KEYS[1]).ok
 if task_type ~= 'none' and task_type ~= 'string' then
     return redis.error_reply('task has wrong type')
@@ -201,8 +309,7 @@ local existing = redis.call('ZSCORE', KEYS[3], ARGV[4])
 if existing then
     return existing
 end
-local task = redis.call('GET', KEYS[1])
-if not task then
+if task_type == 'none' then
     return redis.error_reply('task does not exist')
 end
 if ARGV[5] ~= '' then
@@ -216,10 +323,7 @@ if ARGV[5] ~= '' then
     if redis.call('HGET', KEYS[4], 'cancel_requested') == '1' then
         return redis.error_reply('EXECUTION_CANCEL_REQUESTED')
     end
-    local decoded = cjson.decode(task)
-    local state = decoded.status and decoded.status.state or ''
-    if state == 'TASK_STATE_COMPLETED' or state == 'TASK_STATE_FAILED' or
-       state == 'TASK_STATE_CANCELED' or state == 'TASK_STATE_REJECTED' then
+    if terminal(execution_task_state()) then
         return redis.error_reply('EXECUTION_STALE')
     end
 end
@@ -227,6 +331,12 @@ local task_ttl = redis.call('PTTL', KEYS[1])
 local event_id = redis.call(
     'XADD', KEYS[2], 'MAXLEN', '~', ARGV[2], '*', ARGV[3], ARGV[1]
 )
+-- The engine flushed pending artifacts before this message. Moving the
+-- anchor keeps even a long series of messages from trimming it away.
+if ARGV[6] == '1' then
+    redis.call('SET', KEYS[5], event_id)
+    if task_ttl ~= -1 then redis.call('PEXPIRE', KEYS[5], math.max(1, task_ttl)) end
+end
 local sequence = redis.call('ZINCRBY', KEYS[3], 1, '__seq')
 redis.call('ZADD', KEYS[3], sequence, ARGV[4])
 local excess = redis.call('ZCARD', KEYS[3]) - (tonumber(ARGV[2]) + 1)
@@ -279,28 +389,32 @@ if redis.call('PEXPIRE', KEYS[1], ARGV[1]) == 0 then
 end
 redis.call('PEXPIRE', KEYS[2], ARGV[1])
 redis.call('PEXPIRE', KEYS[3], ARGV[1])
+redis.call('PEXPIRE', KEYS[4], ARGV[1])
 return 1
 `)
 
-// loadTaskAndCursorScript returns a Task snapshot and the stream tail from one
-// Redis linearization point. A concurrent commitTaskEventScript therefore lands
-// wholly before the snapshot/cursor pair or wholly after it.
-var loadTaskAndCursorScript = redisclient.NewScript(`
+// loadTaskAndCursorScript returns a Task snapshot and the event cursor stored
+// with that exact snapshot. Coalesced events after the cursor are replayed by
+// the subscriber instead of being skipped.
+var loadTaskAndCursorScript = redisclient.NewScript(streamTailLua + `
 local task = redis.call('GET', KEYS[1])
 if not task then
     return {0, '', '0-0'}
 end
-local tail = redis.call('XREVRANGE', KEYS[2], '+', '-', 'COUNT', 1)
-local cursor = '0-0'
-if #tail > 0 then
-    cursor = tail[1][1]
+if ARGV[1] == 'tail' then return {1, task, stream_tail()} end
+local cursor = redis.call('GET', KEYS[3])
+if ARGV[1] == 'view' then
+    local tail = stream_tail()
+    return {1, task, cursor or tail, tail}
 end
-return {1, task, cursor}
+return {1, task, cursor or stream_tail()}
 `)
 
 type redisTaskEventTransport struct {
 	client                 redisclient.UniversalClient
+	coalesced              bool
 	expiration             time.Duration
+	streamMaxLen           int64
 	executionLeaseDuration time.Duration
 	executionRetention     time.Duration
 }
@@ -311,7 +425,11 @@ var _ executionlease.Backend = (*redisTaskEventTransport)(nil)
 func newRedisTaskEventTransport(
 	client redisclient.UniversalClient,
 	expiration time.Duration,
+	streamMaxLen int64,
 ) *redisTaskEventTransport {
+	if streamMaxLen <= 0 {
+		streamMaxLen = defaultStreamMaxLen
+	}
 	leaseDuration := 30 * time.Second
 	if expiration < 2*leaseDuration {
 		leaseDuration = expiration / 2
@@ -326,6 +444,7 @@ func newRedisTaskEventTransport(
 	return &redisTaskEventTransport{
 		client:                 client,
 		expiration:             expiration,
+		streamMaxLen:           streamMaxLen,
 		executionLeaseDuration: leaseDuration,
 		executionRetention:     executionRetention,
 	}
@@ -340,6 +459,10 @@ func streamKey(tenant, owner, taskID string) string {
 
 func streamDedupeKey(tenant, owner, taskID string) string {
 	return taskCompanionKey(streamDedupePrefix, taskKey(tenant, owner, taskID))
+}
+
+func snapshotCursorKey(tenant, owner, taskID string) string {
+	return taskCompanionKey(snapshotCursorPrefix, taskKey(tenant, owner, taskID))
 }
 
 func (t *redisTaskEventTransport) CommitTaskEvent(
@@ -365,7 +488,7 @@ func (t *redisTaskEventTransport) commitTaskEventWithOperationID(
 	operationID string,
 ) error {
 	return t.commitTaskEventWithLease(
-		ctx, tenant, owner, task, event, allowCreate, operationID, "", false, false,
+		ctx, tenant, owner, task, event, allowCreate, operationID, "", false, false, taskCommitOptions{},
 	)
 }
 
@@ -380,10 +503,15 @@ func (t *redisTaskEventTransport) commitTaskEventWithLease(
 	runID string,
 	release bool,
 	terminalCanWinCancel bool,
+	commitOpts taskCommitOptions,
 ) error {
-	taskBytes, err := json.Marshal(task)
-	if err != nil {
-		return fmt.Errorf("failed to serialize task: %w", err)
+	var taskBytes []byte
+	if !commitOpts.skipTaskSet {
+		var err error
+		taskBytes, err = json.Marshal(task)
+		if err != nil {
+			return fmt.Errorf("failed to serialize task: %w", err)
+		}
 	}
 	eventBytes, err := json.Marshal(event)
 	if err != nil {
@@ -401,7 +529,11 @@ func (t *redisTaskEventTransport) commitTaskEventWithLease(
 	if terminalCanWinCancel {
 		terminalCanWinCancelFlag = 1
 	}
-	if _, err := commitTaskEventScript.Run(
+	skipTaskSetFlag := 0
+	if commitOpts.skipTaskSet {
+		skipTaskSetFlag = 1
+	}
+	id, err := commitTaskEventScript.Run(
 		ctx,
 		t.client,
 		[]string{
@@ -409,10 +541,11 @@ func (t *redisTaskEventTransport) commitTaskEventWithLease(
 			streamKey(tenant, owner, task.ID),
 			streamDedupeKey(tenant, owner, task.ID),
 			executionKey(tenant, owner, task.ID),
+			snapshotCursorKey(tenant, owner, task.ID),
 		},
 		taskBytes,
 		eventBytes,
-		streamMaxLen,
+		t.streamMaxLen,
 		streamField,
 		t.expiration.Milliseconds(),
 		allowCreateFlag,
@@ -423,8 +556,13 @@ func (t *redisTaskEventTransport) commitTaskEventWithLease(
 		t.executionRetention.Milliseconds(),
 		terminalCanWinCancelFlag,
 		string(task.Status.State),
-	).Result(); err != nil {
+		skipTaskSetFlag,
+	).Text()
+	if err != nil {
 		return fmt.Errorf("failed to store task and event: %w", mapExecutionScriptError(err))
+	}
+	if commitOpts.committedID != nil {
+		*commitOpts.committedID = id
 	}
 	return nil
 }
@@ -441,8 +579,55 @@ func (t *redisTaskEventTransport) CommitExecutionTaskEvent(
 ) error {
 	return t.commitTaskEventWithLease(
 		ctx, tenant, owner, task, event, allowCreate,
-		"op-"+protocol.GenerateMessageID(), runID, release, terminalCanWinCancel,
+		"op-"+protocol.GenerateMessageID(), runID, release, terminalCanWinCancel, taskCommitOptions{},
 	)
+}
+
+func (t *redisTaskEventTransport) CommitExecutionTaskEventWithOptions(
+	ctx context.Context,
+	tenant, owner string,
+	runID string,
+	task *protocol.Task,
+	event protocol.StreamResponse,
+	allowCreate bool,
+	release bool,
+	terminalCanWinCancel bool,
+	commitOpts taskCommitOptions,
+) error {
+	return t.commitTaskEventWithLease(
+		ctx, tenant, owner, task, event, allowCreate,
+		"op-"+protocol.GenerateMessageID(), runID, release, terminalCanWinCancel, commitOpts,
+	)
+}
+
+func (t *redisTaskEventTransport) FlushExecutionTaskSnapshot(
+	ctx context.Context,
+	tenant, owner, runID string,
+	task *protocol.Task,
+	cursor string,
+) error {
+	taskBytes, err := json.Marshal(task)
+	if err != nil {
+		return fmt.Errorf("failed to serialize task: %w", err)
+	}
+	if _, err := flushTaskSnapshotScript.Run(
+		ctx,
+		t.client,
+		[]string{
+			taskKey(tenant, owner, task.ID),
+			streamKey(tenant, owner, task.ID),
+			streamDedupeKey(tenant, owner, task.ID),
+			executionKey(tenant, owner, task.ID),
+			snapshotCursorKey(tenant, owner, task.ID),
+		},
+		taskBytes,
+		t.expiration.Milliseconds(),
+		runID,
+		cursor,
+	).Result(); err != nil {
+		return fmt.Errorf("failed to flush task snapshot: %w", mapExecutionScriptError(err))
+	}
+	return nil
 }
 
 func (t *redisTaskEventTransport) AppendEvent(
@@ -489,13 +674,14 @@ func (t *redisTaskEventTransport) appendEventWithLease(
 			streamKey(tenant, owner, taskID),
 			streamDedupeKey(tenant, owner, taskID),
 			executionKey(tenant, owner, taskID),
+			snapshotCursorKey(tenant, owner, taskID),
 		},
 		payload,
-		streamMaxLen,
+		t.streamMaxLen,
 		streamField,
 		operationID,
 		runID,
-		time.Now().UnixMilli(),
+		t.coalesced && runID != "" && event.GetMessage() != nil,
 	).Result(); err != nil {
 		return fmt.Errorf("failed to append stream event for task %s: %w", taskID, mapExecutionScriptError(err))
 	}
@@ -519,10 +705,19 @@ func (t *redisTaskEventTransport) LoadTaskAndCursor(
 	owner string,
 	taskID string,
 ) (*protocol.Task, string, error) {
+	// PerEvent snapshots are current even when standalone messages follow.
+	mode := "tail"
+	if t.coalesced {
+		mode = "snapshot"
+	}
 	values, err := loadTaskAndCursorScript.Run(
 		ctx,
 		t.client,
-		[]string{taskKey(tenant, owner, taskID), streamKey(tenant, owner, taskID)},
+		[]string{
+			taskKey(tenant, owner, taskID),
+			streamKey(tenant, owner, taskID),
+			snapshotCursorKey(tenant, owner, taskID),
+		}, mode,
 	).Slice()
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to load task %s and stream cursor: %w", taskID, err)
@@ -614,6 +809,7 @@ func (t *redisTaskEventTransport) RefreshTaskLease(
 			taskKey(tenant, owner, taskID),
 			streamKey(tenant, owner, taskID),
 			streamDedupeKey(tenant, owner, taskID),
+			snapshotCursorKey(tenant, owner, taskID),
 		},
 		t.expiration.Milliseconds(),
 	).Int()

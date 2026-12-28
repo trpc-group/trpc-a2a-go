@@ -52,9 +52,10 @@ if execution_type ~= 'none' and execution_type ~= 'hash' then
 end
 
 local task = redis.call('GET', KEYS[1])
+local state = ''
 if task then
     local decoded = cjson.decode(task)
-    local state = decoded.status and decoded.status.state or ''
+    state = decoded.status and decoded.status.state or ''
     if state == 'TASK_STATE_COMPLETED' or state == 'TASK_STATE_FAILED' or
        state == 'TASK_STATE_CANCELED' or state == 'TASK_STATE_REJECTED' then
         return {4, task}
@@ -82,6 +83,7 @@ local redis_time = redis.call('TIME')
 local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
 redis.call('HSET', KEYS[2],
     'run_id', ARGV[1],
+    'task_state', state,
     'lease_until_ms', now_ms + tonumber(ARGV[2]),
     'cancel_requested', '0',
     'cancel_acknowledged', '0',
@@ -164,6 +166,7 @@ return 1
 // KEYS[2] event stream
 // KEYS[3] event dedupe journal (zset)
 // KEYS[4] execution record (hash)
+// KEYS[5] Task snapshot Stream cursor (string)
 // ARGV[1] observed task bytes (CAS)
 // ARGV[2] canceled task JSON
 // ARGV[3] canceled event JSON
@@ -173,11 +176,12 @@ return 1
 // ARGV[7] stream field name
 // ARGV[8] execution key TTL (ms)
 // ARGV[9] lease duration (ms)
+// ARGV[10..11] observed snapshot cursor and Stream tail for a replayed task
 //
 // Returns {code, task[, event_id]}: 1 intent acknowledged, 2 committed, 3 not
 // cancelable, 4 not found, 5 CAS mismatch, 6 suspend handoff in progress, and
 // 7 intent recorded but not yet acknowledged by the owner.
-var requestExecutionCancelScript = redisclient.NewScript(`
+var requestExecutionCancelScript = redisclient.NewScript(streamTailLua + `
 local task_type = redis.call('TYPE', KEYS[1]).ok
 if task_type ~= 'none' and task_type ~= 'string' then
     return redis.error_reply('EXECUTION_WRONG_TASK_TYPE')
@@ -238,19 +242,32 @@ if active then
             'lease_until_ms', now_ms + tonumber(ARGV[9]))
         redis.call('PEXPIRE', KEYS[4], ARGV[8])
     end
-    if redis.call('HGET', KEYS[4], 'cancel_acknowledged') == '1' then
-        return {1, task}
+    local code = 7
+    if redis.call('HGET', KEYS[4], 'cancel_acknowledged') == '1' then code = 1 end
+    if ARGV[12] == '1' then
+        -- Capture the acceptance boundary without delaying intent for a CAS retry.
+        local tail = stream_tail()
+        return {code, task, redis.call('GET', KEYS[5]) or tail, tail}
     end
-    return {7, task}
+    return {code, task}
 end
 if task ~= ARGV[1] then
     return {5, task}
+end
+-- XADD can change the effective Task without changing a byte of task:*.
+-- Only fence a no-live commit: active owners must receive intent immediately.
+if ARGV[11] ~= '' then
+    local tail = stream_tail()
+    if tail ~= ARGV[11] or (redis.call('GET', KEYS[5]) or tail) ~= ARGV[10] then
+        return {5, task}
+    end
 end
 
 local event_id = redis.call(
     'XADD', KEYS[2], 'MAXLEN', '~', ARGV[4], '*', ARGV[7], ARGV[3]
 )
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[5])
+redis.call('SET', KEYS[5], event_id, 'PX', ARGV[5])
 redis.call('PEXPIRE', KEYS[2], ARGV[5])
 local sequence = redis.call('ZINCRBY', KEYS[3], 1, '__seq')
 redis.call('ZADD', KEYS[3], sequence, ARGV[6])
@@ -294,6 +311,23 @@ func (t *redisTaskEventTransport) AcquireExecution(
 			}
 			continue
 		}
+		if code == 1 && t.coalesced && values[1] != "" {
+			// The lease fences the previous owner. Checkpoint its committed
+			// tail before admission so even an immediate cancellation or a
+			// second crash cannot overwrite it with the pre-takeover snapshot.
+			view, err := loadTaskView(ctx, t.client, tenant, owner, taskID)
+			if err == nil && view.task == nil {
+				err = taskmanager.ErrTaskNotFound(taskID)
+			}
+			if err == nil && view.cursor != view.tail {
+				err = t.FlushExecutionTaskSnapshot(ctx, tenant, owner, runID, view.task, view.tail)
+			}
+			if err != nil {
+				_ = t.ReleaseExecution(context.Background(), tenant, owner, taskID, runID)
+				return nil, false, false, fmt.Errorf("recover task %s: %w", taskID, err)
+			}
+			return view.task, true, false, nil
+		}
 		task, err := decodeOptionalExecutionTask(values[1])
 		if err != nil {
 			return nil, false, false, fmt.Errorf("acquire execution for task %s: %w", taskID, err)
@@ -311,57 +345,36 @@ func (t *redisTaskEventTransport) RequestExecutionCancel(
 		if err := ctx.Err(); err != nil {
 			return nil, false, false, err
 		}
-		currentBytes, err := t.client.Get(ctx, taskKey(tenant, owner, taskID)).Bytes()
-		if errors.Is(err, redisclient.Nil) {
-			// Lazy-created runs may not have a Task yet. Lua still records
-			// cancel intent against a live lease.
-			currentBytes = nil
-			err = nil
-		}
+		view, err := t.loadCancelTaskView(ctx, tenant, owner, taskID)
 		if err != nil {
 			return nil, false, false, fmt.Errorf("load task %s for cancellation: %w", taskID, err)
 		}
 
-		canceledBytes, eventBytes, err := encodeCanceledTaskEvent(currentBytes, taskID)
+		code, values, err := t.runCancelScript(ctx, tenant, owner, taskID, operationID, view)
 		if err != nil {
 			return nil, false, false, err
 		}
 
-		values, err := requestExecutionCancelScript.Run(
-			ctx,
-			t.client,
-			[]string{
-				taskKey(tenant, owner, taskID),
-				streamKey(tenant, owner, taskID),
-				streamDedupeKey(tenant, owner, taskID),
-				executionKey(tenant, owner, taskID),
-			},
-			currentBytes,
-			canceledBytes,
-			eventBytes,
-			streamMaxLen,
-			t.expiration.Milliseconds(),
-			operationID,
-			streamField,
-			t.executionRetention.Milliseconds(),
-			t.executionLeaseDuration.Milliseconds(),
-		).Slice()
-		if err != nil {
-			return nil, false, false, fmt.Errorf("request cancellation for task %s: %w", taskID, err)
-		}
-		if len(values) < 2 {
-			return nil, false, false, fmt.Errorf("request cancellation for task %s: invalid result", taskID)
-		}
-		code, ok := values[0].(int64)
-		if !ok {
-			return nil, false, false, fmt.Errorf("request cancellation for task %s: invalid result code", taskID)
-		}
-		if code == 5 {
+		switch code {
+		case 5:
 			continue
-		}
-		if code == 4 {
+		case 4:
 			return nil, false, false, taskmanager.ErrTaskNotFound(taskID)
+		case 6:
+			if err := waitCancelHandoff(ctx, taskID); err != nil {
+				return nil, false, false, err
+			}
+			continue
+		case 1, 7:
+			if len(values) == 4 {
+				task, err := t.resolveReplayedCancelView(ctx, tenant, owner, taskID, view, values)
+				if err != nil {
+					return nil, false, false, err
+				}
+				return task, false, code == 1, nil
+			}
 		}
+
 		resultTask, err := decodeOptionalExecutionTask(values[1])
 		if err != nil {
 			return nil, false, false, fmt.Errorf("request cancellation for task %s: %w", taskID, err)
@@ -371,22 +384,112 @@ func (t *redisTaskEventTransport) RequestExecutionCancel(
 			return resultTask, false, true, nil
 		case 2:
 			return resultTask, true, true, nil
-		case 3:
-			return resultTask, false, false, nil
-		case 6:
-			select {
-			case <-ctx.Done():
-				return nil, false, false, fmt.Errorf("request cancellation for task %s: %w", taskID, ctx.Err())
-			case <-time.After(10 * time.Millisecond):
-			}
-			continue
-		case 7:
+		case 3, 7:
 			return resultTask, false, false, nil
 		default:
 			return nil, false, false, fmt.Errorf(
 				"request cancellation for task %s: unknown result code %d", taskID, code,
 			)
 		}
+	}
+}
+
+func (t *redisTaskEventTransport) loadCancelTaskView(
+	ctx context.Context,
+	tenant, owner, taskID string,
+) (taskView, error) {
+	if t.coalesced {
+		return loadTaskView(ctx, t.client, tenant, owner, taskID)
+	}
+	var view taskView
+	raw, err := t.client.Get(ctx, taskKey(tenant, owner, taskID)).Result()
+	view.raw = raw
+	if errors.Is(err, redisclient.Nil) {
+		return view, nil
+	}
+	if err != nil {
+		return view, err
+	}
+	view.task, err = decodeOptionalExecutionTask(view.raw)
+	return view, err
+}
+
+func (t *redisTaskEventTransport) runCancelScript(
+	ctx context.Context,
+	tenant, owner, taskID, operationID string,
+	view taskView,
+) (int64, []any, error) {
+	canceledBytes, eventBytes, err := encodeCanceledTaskEvent(view.task)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	values, err := requestExecutionCancelScript.Run(
+		ctx,
+		t.client,
+		[]string{
+			taskKey(tenant, owner, taskID),
+			streamKey(tenant, owner, taskID),
+			streamDedupeKey(tenant, owner, taskID),
+			executionKey(tenant, owner, taskID),
+			snapshotCursorKey(tenant, owner, taskID),
+		},
+		view.raw,
+		canceledBytes,
+		eventBytes,
+		t.streamMaxLen,
+		t.expiration.Milliseconds(),
+		operationID,
+		streamField,
+		t.executionRetention.Milliseconds(),
+		t.executionLeaseDuration.Milliseconds(),
+		view.cursor,
+		view.tail,
+		t.coalesced, // The first Task may appear between the read and cancellation.
+	).Slice()
+	if err != nil {
+		return 0, nil, fmt.Errorf("request cancellation for task %s: %w", taskID, err)
+	}
+	if len(values) < 2 {
+		return 0, nil, fmt.Errorf("request cancellation for task %s: invalid result", taskID)
+	}
+	code, ok := values[0].(int64)
+	if !ok {
+		return 0, nil, fmt.Errorf("request cancellation for task %s: invalid result code", taskID)
+	}
+	return code, values, nil
+}
+
+func (t *redisTaskEventTransport) resolveReplayedCancelView(
+	ctx context.Context,
+	tenant, owner, taskID string,
+	view taskView,
+	values []any,
+) (*protocol.Task, error) {
+	cursor, okCursor := values[2].(string)
+	tail, okTail := values[3].(string)
+	if !okCursor || !okTail || cursor == "" || tail == "" {
+		return nil, fmt.Errorf("invalid cancel boundary for task %s", taskID)
+	}
+	if values[1] != view.raw || cursor != view.cursor || tail != view.tail {
+		task, err := decodeOptionalExecutionTask(values[1])
+		if err != nil || task == nil {
+			return nil, fmt.Errorf("invalid cancel snapshot for task %s: %v", taskID, err)
+		}
+		view = taskView{task: task, cursor: cursor, tail: tail}
+		if err := view.replay(ctx, t.client, streamKey(tenant, owner, taskID)); err != nil {
+			return nil, err
+		}
+	}
+	return view.task, nil
+}
+
+func waitCancelHandoff(ctx context.Context, taskID string) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("request cancellation for task %s: %w", taskID, ctx.Err())
+	case <-time.After(10 * time.Millisecond):
+		return nil
 	}
 }
 
@@ -406,18 +509,12 @@ func (t *redisTaskEventTransport) AcknowledgeExecutionCancel(
 	return nil
 }
 
-func encodeCanceledTaskEvent(currentBytes []byte, taskID string) ([]byte, []byte, error) {
-	if len(currentBytes) == 0 {
+func encodeCanceledTaskEvent(task *protocol.Task) ([]byte, []byte, error) {
+	if task == nil || isFinalState(task.Status.State) {
 		return nil, nil, nil
 	}
-	var task protocol.Task
-	if err := json.Unmarshal(currentBytes, &task); err != nil {
-		return nil, nil, fmt.Errorf("decode task %s for cancellation: %w", taskID, err)
-	}
-	if isFinalState(task.Status.State) {
-		return nil, nil, nil
-	}
-	canceled := copyTask(&task)
+	taskID := task.ID
+	canceled := copyTask(task)
 	status := protocol.TaskStatus{
 		State:     protocol.TaskStateCanceled,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),

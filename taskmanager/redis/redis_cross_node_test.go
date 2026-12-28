@@ -23,6 +23,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-a2a-go/taskmanager/redis/v2/internal/executionlease"
 	"trpc.group/trpc-go/trpc-a2a-go/v2/protocol"
+	"trpc.group/trpc-go/trpc-a2a-go/v2/push"
 	"trpc.group/trpc-go/trpc-a2a-go/v2/taskmanager"
 )
 
@@ -141,6 +142,26 @@ func (*nonBlockingEmptyTransport) RefreshTaskLease(
 	return nil
 }
 
+func (*nonBlockingEmptyTransport) CommitExecutionTaskEventWithOptions(
+	context.Context,
+	string, string,
+	string,
+	*protocol.Task,
+	protocol.StreamResponse,
+	bool, bool, bool,
+	taskCommitOptions,
+) error {
+	return nil
+}
+
+func (*nonBlockingEmptyTransport) FlushExecutionTaskSnapshot(
+	context.Context,
+	string, string, string,
+	*protocol.Task, string,
+) error {
+	return nil
+}
+
 func (t *nonBlockingEmptyTransport) ReadAfter(
 	context.Context,
 	string,
@@ -192,6 +213,26 @@ func (*readSequenceTransport) RefreshTaskLease(
 	string,
 	string,
 	string,
+) error {
+	return nil
+}
+
+func (*readSequenceTransport) CommitExecutionTaskEventWithOptions(
+	context.Context,
+	string, string,
+	string,
+	*protocol.Task,
+	protocol.StreamResponse,
+	bool, bool, bool,
+	taskCommitOptions,
+) error {
+	return nil
+}
+
+func (*readSequenceTransport) FlushExecutionTaskSnapshot(
+	context.Context,
+	string, string, string,
+	*protocol.Task, string,
 ) error {
 	return nil
 }
@@ -1531,7 +1572,8 @@ func TestStreamResubscribe_LiveTaskRenewsLeaseUntilTerminal(t *testing.T) {
 		return out, nil
 	})
 	const expiration = time.Second
-	manager, mr := setupTest(t, processor, WithExpireTime(expiration))
+	manager, mr := setupTest(t, processor, WithExpireTime(expiration),
+		WithPushNotifications(push.Config{ManualDelivery: true}))
 
 	returnImmediately := true
 	params := sendParams("long task", "ctx-expired-live")
@@ -2409,7 +2451,7 @@ func TestCrossNode_SubMillisecondExpirationIsClamped(t *testing.T) {
 // The event-transport path preserves storeTask's push-registration TTL refresh
 // without pulling the cross-slot push key into the atomic Task/event script.
 func TestCrossNode_TaskCommitRefreshesPushConfigExpiration(t *testing.T) {
-	manager, _ := setupTest(t, scriptedExecutor())
+	manager, _ := setupTest(t, scriptedExecutor(), WithPushNotifications(push.Config{ManualDelivery: true}))
 	task := storedTask(t, manager, "task-push-expire", "ctx-push-expire", protocol.TaskStateWorking)
 	pushKey := pushNotificationKey("", "", task.ID)
 	if err := manager.client.HSet(context.Background(), pushKey, "config", "value").Err(); err != nil {
