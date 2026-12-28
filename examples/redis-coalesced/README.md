@@ -9,7 +9,7 @@ Demonstrates **`TaskPersistenceCoalesced`**: stream events are still **`XADD`’
 | **Server** | Streams a **growing artifact** (many `AppendArtifact` chunks) through Redis TaskManager with coalesced snapshot writes |
 | **Client** | Calls A2A `message/stream`, then **`tasks/get`** to verify the final persisted Task |
 
-This example focuses on the **write path** (fewer large `SET task:*` operations). It does **not** exercise cross-pod **resubscribe** or snapshot-cursor replay; see `taskmanager/redis/persistence_test.go` and project docs for read-path behavior.
+This example focuses on the **write path** (fewer large `SET task:*` operations). See [`task_replay_test.go`](../../taskmanager/redis/task_replay_test.go) for cross-pod reads and crash recovery.
 
 Compare with [`examples/redis`](../redis/README.md), which uses the default **`TaskPersistencePerEvent`** (full Task `SET` on every task-changing event).
 
@@ -21,12 +21,31 @@ Each chunk:
   merge full Task in memory
   skip SET task:*            (usually; PEXPIRE keys only)
 
-On threshold or status/finish:
+On threshold, status/finish, or before a Message when deltas are pending:
   SET full task:*
   SET task-snapshot-cursor:* (aligned with Stream tail in flush Lua)
 ```
 
 No `artifact-parts:*` sidecar keys are used.
+
+### What if the writer exits after chunk 40?
+
+With a threshold of 32, Redis may have committed 40 chunks while `task:*` covers only 32. On any replica, `tasks/get` atomically reads the snapshot, its Stream position (cursor) and the current tail. It replays chunks 33–40 in order without chasing new writes or updating Redis. `FlushOnGetTask` additionally requests a flush on the local writer only. `tasks/list` still reads stored snapshots.
+
+After the writer's lease expires, a new owner recovers and checkpoints all 40 chunks before starting a continuation. Cancellation without a live owner also preserves them and checks that snapshot, cursor and tail are unchanged before committing. Recovery does not restart the processor or recover output not yet committed to Redis.
+
+Use the same persistence mode, Stream limit and push configuration on all replicas. Recovery requires an unexpired Task and intact snapshot, cursor and journal; do not delete or evict them independently. The effective flush threshold is capped at `TaskEventStreamMaxLen - 1` to retain the cursor entry. A one-entry Stream forces full writes. A standalone Message flushes pending artifacts first. If concurrent trimming removes the cursor, readers retry from a fresh snapshot. An unresolved gap or malformed event fails the operation rather than committing a partial view.
+
+### Benchmark the full write path
+
+Run from the repository root with both the root module and `./taskmanager/redis` in your Go workspace. Use a dedicated disposable Redis server: the benchmark writes expiring tasks and measures instance-wide `INFO CPU`.
+
+```bash
+A2A_REDIS_BENCH_ADDR=127.0.0.1:6379 go test ./taskmanager/redis \
+  -run '^$' -bench '^BenchmarkRealRedisArtifactStream$' -benchtime=1x -count=3
+```
+
+Each iteration runs 1,500 chunks of 256 bytes through the engine, including initial and terminal status commits. `redis-ms/op` measures Redis process CPU per stream. `flushes/op` counts standalone snapshot flushes, excluding status commits. With no 200 ms pauses, the default coalesced configuration performs 46 standalone flushes.
 
 ## Prerequisites
 

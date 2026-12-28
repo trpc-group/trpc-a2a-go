@@ -25,6 +25,7 @@ type snapshotCoalescer struct {
 
 	mu             sync.Mutex
 	pending        *protocol.Task
+	cursor         string
 	dirty          bool
 	bufferedEvents int
 	timer          *time.Timer
@@ -59,19 +60,17 @@ func (c *snapshotCoalescer) abortCommit() {
 	c.mu.Unlock()
 }
 
-// failCommit releases a commit lock while retaining pending data for retry on
-// transient failures. A stale execution can never flush its snapshot again, so
-// discard it rather than letting tasks/get hide the new owner's Redis state.
-func (c *snapshotCoalescer) failCommit(err error) {
-	if errors.Is(err, executionlease.ErrStale) {
-		c.clearPendingLocked()
-	}
+// A failed response does not imply the write failed. Leave recovery to
+// replay rather than letting a timer or finish publish an older snapshot.
+func (c *snapshotCoalescer) failCommit() {
+	c.clearPendingLocked()
 	c.mu.Unlock()
 }
 
-func (c *snapshotCoalescer) completeCommit(task *protocol.Task) error {
+func (c *snapshotCoalescer) completeCommit(task *protocol.Task, cursor string) error {
 	defer c.mu.Unlock()
 	c.pending = copyTask(task)
+	c.cursor = cursor
 	c.dirty = true
 	c.bufferedEvents++
 	cfg := c.manager.options.Persistence
@@ -111,7 +110,7 @@ func (c *snapshotCoalescer) flushLocked(ctx context.Context) error {
 		c.timer = nil
 	}
 	task := c.pending
-	if err := c.manager.flushTaskSnapshot(ctx, c.tenant, c.owner, c.runID, task); err != nil {
+	if err := c.manager.flushTaskSnapshot(ctx, c.tenant, c.owner, c.runID, task, c.cursor); err != nil {
 		if errors.Is(err, executionlease.ErrStale) {
 			c.clearPendingLocked()
 		}
@@ -134,6 +133,7 @@ func (c *snapshotCoalescer) clearPendingLocked() {
 		c.timer = nil
 	}
 	c.pending = nil
+	c.cursor = ""
 	c.dirty = false
 	c.bufferedEvents = 0
 }

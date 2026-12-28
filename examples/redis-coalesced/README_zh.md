@@ -11,7 +11,7 @@ English version: [README.md](./README.md).
 | **Server** | 通过 Redis TaskManager 流式输出**不断增长的 Artifact**（多次 `AppendArtifact`），并启用合并快照 |
 | **Client** | 调用 A2A `message/stream`，结束后 **`tasks/get`** 校验 Task 已完整落库 |
 
-本示例侧重 **写路径**（减少大 `SET task:*`）。**不包含**跨 Pod **resubscribe**、snapshot cursor 补帧演示；读路径见 `taskmanager/redis/persistence_test.go` 及项目内说明文档。
+本示例演示如何减少大 `SET task:*` 操作。跨 Pod 查询与故障恢复用例见 [`task_replay_test.go`](../../taskmanager/redis/task_replay_test.go)。
 
 与 [`examples/redis`](../redis/README_zh.md) 对照：后者使用默认 **`TaskPersistencePerEvent`**（每个 Task 变更事件都 SET 完整快照）。
 
@@ -23,12 +23,31 @@ English version: [README.md](./README.md).
   进程内合并完整 Task
   跳过 SET task:*        （多数情况，仅 PEXPIRE 续期）
 
-达到阈值或 status/结束：
+达到阈值、提交状态或在有待刷增量时发送独立 Message：
   SET 完整 task:*
   SET task-snapshot-cursor:*（flush Lua 中与 Stream 尾部对齐）
 ```
 
 不创建 `artifact-parts:*` Sidecar。
+
+### 如果执行 Pod 在第 40 个分片后退出，会丢数据吗？
+
+假设每 32 个分片写一次完整快照。Pod A 已向 Redis 提交 40 个分片，`task:*` 只保存了前 32 个。Pod B 调用 `tasks/get` 时，会同时读取快照、快照对应的事件位置（游标）和当时的 Stream 尾部，再按顺序补上第 33～40 个分片。查询不会一直追着新事件跑，也不会把结果写回 Redis。`FlushOnGetTask` 仅用于额外要求执行 Pod 在本地查询前刷新。`tasks/list` 仍读取已保存的快照。
+
+如果 A 异常退出，执行租约到期后，新执行者会在接管时恢复并保存这 40 个分片。若此时直接取消，取消操作也会保留全部 40 个分片，并在提交前确认快照、游标和流尾都没变。这里恢复的是已提交的任务内容，不会自动重启模型，也无法恢复尚未提交的输出。
+
+所有副本应使用相同的持久化模式、Stream 长度和 Push 开关。以上保证以 Redis 中的任务未过期、快照、游标和事件日志未被独立删除或驱逐为前提。SDK 为快照游标预留一个位置，实际刷新阈值不超过 `TaskEventStreamMaxLen - 1`；长度为 1 时逐事件写快照。独立 Message 发送前会先刷新待写内容。若并发裁剪导致游标不可用，SDK 会重新读取快照；仍无法回放或遇到损坏的事件时返回错误，不用不完整的结果覆盖快照。
+
+### 如何测量完整写入路径？
+
+在仓库根目录运行，Go 工作区需同时使用根模块和 `./taskmanager/redis`。请指定独占的临时 Redis 实例，测试会创建带过期时间的任务，并读取实例级 `INFO CPU`。
+
+```bash
+A2A_REDIS_BENCH_ADDR=127.0.0.1:6379 go test ./taskmanager/redis \
+  -run '^$' -bench '^BenchmarkRealRedisArtifactStream$' -benchtime=1x -count=3
+```
+
+每次迭代通过执行引擎处理 1500 个 256 字节分片，包含初始状态和终态提交。`redis-ms/op` 是每条流的 Redis 进程 CPU 时间，`flushes/op` 是独立快照刷新次数，不包括状态提交。默认配置在没有超过 200ms 的停顿时会独立刷新 46 次。
 
 ## 前置条件
 

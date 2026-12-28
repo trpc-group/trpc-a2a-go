@@ -276,6 +276,11 @@ func (m *TaskManager) prepareExecution(
 		return nil, taskmanager.ErrInvalidParams(fmt.Sprintf("task %s already has an active execution", taskID))
 	}
 	ex.live.leaseUntilMillis.Store(time.Now().Add(m.executionLeaseDuration).UnixMilli())
+	// Initialize before publication: a concurrent GetTask can see live as soon
+	// as registerExecution releases cancelMu.
+	if m.options.Persistence.coalesced() {
+		ex.live.coalescer = newSnapshotCoalescer(m, request.Tenant, owner, taskID, ex.live.runID)
+	}
 
 	// Register-or-reject atomically under the process-local registry lock. The
 	// Redis lease remains the cross-node source of truth; this map only exposes
@@ -292,8 +297,6 @@ func (m *TaskManager) prepareExecution(
 		cancel()
 		return nil, err
 	}
-	ex.live.coalescer = newSnapshotCoalescer(m, request.Tenant, owner, taskID, ex.live.runID)
-
 	leaseCheckStarted := time.Now()
 	owned, canceled, err := m.executionLease.CheckAndRenewExecution(
 		ctx, request.Tenant, owner, taskID, ex.live.runID,
@@ -879,6 +882,14 @@ func (ex *execution) processMessageEvent(msg *protocol.Message) {
 	ex.manager.stampReplyMessage(&contextID, msg)
 	response := protocol.NewStreamResponseMessage(msg)
 	if ex.task != nil {
+		// Messages consume Stream capacity but do not change the Task. Cover
+		// prior artifacts before the message append advances the cursor.
+		if c := ex.live.coalescer; c != nil {
+			if err := c.Flush(context.Background()); err != nil {
+				ex.failRun(fmt.Errorf("flush before message for task %s: %w", ex.ec.TaskID, err))
+				return
+			}
+		}
 		if err := ex.manager.appendExecutionEvent(
 			context.Background(), ex.ec.Tenant, ex.owner, ex.ec.TaskID, ex.live.runID, response,
 		); err != nil {
@@ -1039,7 +1050,7 @@ func (ex *execution) processStatusEvent(
 		allowCreate, releaseLease, terminalCanWinCancel,
 	); err != nil {
 		if commitLocked {
-			ex.live.coalescer.failCommit(err)
+			ex.live.coalescer.failCommit()
 		}
 		ex.handleStatusCommitError(err, final, yielding, ev.TaskID, status.State)
 		return
@@ -1155,8 +1166,10 @@ func (ex *execution) processArtifactEvent(ev *protocol.TaskArtifactUpdateEvent) 
 	// Persist before broadcast (consistency order).
 	response := protocol.NewStreamResponseArtifactUpdate(ev)
 	commitOpts := ex.manager.buildTaskCommitOptions(allowCreate)
+	var committedID string
 	commitLocked := commitOpts.skipTaskSet && ex.live.coalescer != nil && ex.live.coalescer.beginCommit()
 	if commitLocked {
+		commitOpts.committedID = &committedID
 		defer func() {
 			if commitLocked {
 				ex.live.coalescer.abortCommit()
@@ -1168,7 +1181,7 @@ func (ex *execution) processArtifactEvent(ev *protocol.TaskArtifactUpdateEvent) 
 		allowCreate, false, false, commitOpts,
 	); err != nil {
 		if commitLocked {
-			ex.live.coalescer.failCommit(err)
+			ex.live.coalescer.failCommit()
 			commitLocked = false
 		}
 		if errors.Is(err, executionlease.ErrCancelRequested) {
@@ -1179,7 +1192,7 @@ func (ex *execution) processArtifactEvent(ev *protocol.TaskArtifactUpdateEvent) 
 		return
 	}
 	if commitLocked {
-		if err := ex.live.coalescer.completeCommit(nextTask); err != nil {
+		if err := ex.live.coalescer.completeCommit(nextTask, committedID); err != nil {
 			commitLocked = false
 			ex.failRun(fmt.Errorf("failed to flush task %s snapshot: %w", ev.TaskID, err))
 			return

@@ -16,8 +16,9 @@ func (m *TaskManager) flushTaskSnapshot(
 	ctx context.Context,
 	tenant, owner, runID string,
 	task *protocol.Task,
+	cursor string,
 ) error {
-	return m.eventTransport.FlushExecutionTaskSnapshot(ctx, tenant, owner, runID, task)
+	return m.eventTransport.FlushExecutionTaskSnapshot(ctx, tenant, owner, runID, task, cursor)
 }
 
 func (m *TaskManager) buildTaskCommitOptions(
@@ -25,7 +26,7 @@ func (m *TaskManager) buildTaskCommitOptions(
 ) taskCommitOptions {
 	opts := taskCommitOptions{}
 	cfg := m.options.Persistence
-	if !cfg.coalesced() || allowCreate {
+	if !cfg.coalesced() || allowCreate || m.options.TaskEventStreamMaxLen == 1 {
 		return opts
 	}
 	opts.skipTaskSet = true

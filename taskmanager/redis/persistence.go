@@ -24,7 +24,10 @@ const (
 //
 // Redis Stream events are never coalesced: every event is still appended
 // immediately for cross-node subscriptions. Only the complete task:* snapshot
-// SET is delayed.
+// SET is delayed. With coalescing enabled on all replicas, GetTask, takeover
+// and no-live cancellation include committed deltas through a fixed Stream
+// boundary. This requires the Task, cursor and journal to survive in Redis;
+// it does not resume a failed processor or recover uncommitted output.
 type TaskPersistenceConfig struct {
 	Mode TaskPersistenceMode
 
@@ -32,11 +35,13 @@ type TaskPersistenceConfig struct {
 	// stream becomes quiet for this duration. Zero disables time-based flushes.
 	SnapshotFlushInterval time.Duration
 	// MaxBufferedTaskEvents flushes after this many Task-changing artifact
-	// events. Values <= 0 use the default of 32.
+	// events. Values <= 0 use the default of 32. The effective limit also
+	// reserves a slot in TaskEventStreamMaxLen for the snapshot cursor.
+	// A one-entry Stream requires full snapshots for every update.
 	MaxBufferedTaskEvents int
 	// FlushOnGetTask flushes a locally owned pending snapshot before tasks/get.
-	// A request handled by another replica may still observe a snapshot bounded
-	// by the configured time/event thresholds.
+	// Off by default: reads replay committed deltas without writing a snapshot.
+	// A remote reader never forces a flush on the executing replica.
 	FlushOnGetTask bool
 }
 

@@ -8,68 +8,110 @@ package redis
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+
 	"trpc.group/trpc-go/trpc-a2a-go/v2/protocol"
 )
 
 func BenchmarkArtifactCommitsPerEvent(b *testing.B) {
-	benchmarkArtifactCommits(b, DefaultTaskPersistenceConfig())
+	benchmarkArtifactCommits(b, miniredis.RunT(b).Addr(), DefaultTaskPersistenceConfig(), 64, false)
 }
 
 func BenchmarkArtifactCommitsCoalesced(b *testing.B) {
-	cfg := CoalescedTaskPersistenceDefaults()
-	cfg.SnapshotFlushInterval = 0
-	cfg.MaxBufferedTaskEvents = 1000
-	benchmarkArtifactCommits(b, cfg)
+	benchmarkArtifactCommits(b, miniredis.RunT(b).Addr(), CoalescedTaskPersistenceDefaults(), 64, false)
 }
 
-func benchmarkArtifactCommits(b *testing.B, persistence TaskPersistenceConfig) {
-	mr := miniredis.RunT(b)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+// BenchmarkRealRedisArtifactStream needs a disposable, idle Redis instance:
+// INFO CPU measures the whole server. One iteration is a full 1500 x 256B
+// stream, including admission, coalescer flushes and the terminal commit.
+func BenchmarkRealRedisArtifactStream(b *testing.B) {
+	addr := os.Getenv("A2A_REDIS_BENCH_ADDR")
+	if addr == "" {
+		b.Skip("set A2A_REDIS_BENCH_ADDR to a dedicated Redis address")
+	}
+	noMidStream := CoalescedTaskPersistenceDefaults()
+	noMidStream.SnapshotFlushInterval = 0
+	noMidStream.MaxBufferedTaskEvents = 2000
+	for _, tc := range []struct {
+		name string
+		cfg  TaskPersistenceConfig
+	}{
+		{"PerEvent", DefaultTaskPersistenceConfig()},
+		{"Coalesced", CoalescedTaskPersistenceDefaults()},
+		{"TerminalOnly", noMidStream},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			benchmarkArtifactCommits(b, addr, tc.cfg, 1500, true)
+		})
+	}
+}
+
+func benchmarkArtifactCommits(b *testing.B, addr string, cfg TaskPersistenceConfig, chunks int, realRedis bool) {
+	client := redis.NewClient(&redis.Options{Addr: addr})
 	b.Cleanup(func() { _ = client.Close() })
-	manager, err := NewTaskManager(scriptedExecutor(), client, WithTaskPersistence(persistence))
+	manager, err := NewTaskManager(streamingArtifactProcessor(chunks, nil), client,
+		WithTaskPersistence(cfg), WithExpireTime(5*time.Minute))
 	if err != nil {
 		b.Fatalf("NewTaskManager: %v", err)
 	}
 	b.Cleanup(func() { _ = manager.Close() })
-
+	counter := &countingFlushTransport{taskEventTransport: manager.eventTransport}
+	manager.eventTransport = counter
 	ctx := context.Background()
-	taskID := "bench-task"
-	tenant, owner := "", ""
-	runID := "run-bench"
-	if _, acquired, _, err := manager.executionLease.AcquireExecution(ctx, tenant, owner, taskID, runID); err != nil || !acquired {
-		b.Fatalf("AcquireExecution: acquired=%v err=%v", acquired, err)
+	var startCPU float64
+	if realRedis {
+		startCPU = redisCPUSeconds(b, client)
 	}
-
-	task := protocol.NewTask(taskID, "ctx-bench")
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		text := strings.Repeat("a", 256)
-		appendFlag := i > 0
-		part := protocol.NewTextPart(text)
-		next := copyTask(task)
-		next.Artifacts, _ = protocol.AppendArtifact(next.Artifacts, protocol.Artifact{
-			ArtifactID: "art-bench",
-			Parts:      []*protocol.Part{part},
-		}, appendFlag)
-		ev := &protocol.TaskArtifactUpdateEvent{
-			TaskID: taskID, ContextID: "ctx-bench", Artifact: protocol.Artifact{
-				ArtifactID: "art-bench",
-				Parts:      []*protocol.Part{part},
-			},
-			Append: &appendFlag,
+		params := sendParams("start", protocol.GenerateMessageID())
+		params.Tenant = "redis-bench-" + protocol.GenerateMessageID()
+		response, err := manager.OnSendMessage(ctx, params)
+		if err != nil {
+			b.Fatal(err)
 		}
-		commitOpts := manager.buildTaskCommitOptions(i == 0)
-		if err := manager.commitExecutionTaskEventWithOptions(
-			ctx, tenant, owner, runID, next, protocol.NewStreamResponseArtifactUpdate(ev),
-			i == 0, false, false, commitOpts,
-		); err != nil {
-			b.Fatalf("commit: %v", err)
+		task := response.GetTask()
+		if task == nil || task.Status.State != protocol.TaskStateCompleted ||
+			len(task.Artifacts) != 1 || len(task.Artifacts[0].Parts) != chunks {
+			b.Fatal("incomplete benchmark stream")
 		}
-		task = next
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(counter.flushes.Load())/float64(b.N), "flushes/op")
+	if realRedis {
+		b.ReportMetric((redisCPUSeconds(b, client)-startCPU)*1000/float64(b.N), "redis-ms/op")
+	}
+}
+
+func redisCPUSeconds(b *testing.B, client *redis.Client) float64 {
+	b.Helper()
+	info, err := client.Info(context.Background(), "cpu").Result()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var total float64
+	fields := 0
+	for _, line := range strings.Split(info, "\r\n") {
+		key, value, _ := strings.Cut(line, ":")
+		if key == "used_cpu_user" || key == "used_cpu_sys" {
+			seconds, err := strconv.ParseFloat(value, 64)
+			if err != nil {
+				b.Fatal(err)
+			}
+			total += seconds
+			fields++
+		}
+	}
+	if fields != 2 {
+		b.Fatal("missing INFO CPU counters")
+	}
+	return total
 }

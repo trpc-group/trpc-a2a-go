@@ -29,9 +29,10 @@ func (t *countingFlushTransport) FlushExecutionTaskSnapshot(
 	ctx context.Context,
 	tenant, owner, runID string,
 	task *protocol.Task,
+	cursor string,
 ) error {
 	t.flushes.Add(1)
-	return t.taskEventTransport.FlushExecutionTaskSnapshot(ctx, tenant, owner, runID, task)
+	return t.taskEventTransport.FlushExecutionTaskSnapshot(ctx, tenant, owner, runID, task, cursor)
 }
 
 func TestCoalescedStatusCommitConsumesPendingSnapshot(t *testing.T) {
@@ -75,7 +76,7 @@ func TestCoalescedGetReadsPendingSnapshotAtomically(t *testing.T) {
 	if !live.coalescer.beginCommit() {
 		t.Fatal("coalescer did not enter commit in coalesced mode")
 	}
-	if err := live.coalescer.completeCommit(pending); err != nil {
+	if err := live.coalescer.completeCommit(pending, "0-0"); err != nil {
 		t.Fatalf("completeCommit: %v", err)
 	}
 	key := newScopedID("", "", stored.ID)
@@ -115,7 +116,7 @@ func TestCoalescedStaleFlushDoesNotHidePersistedTerminalTask(t *testing.T) {
 	if !live.coalescer.beginCommit() {
 		t.Fatal("coalescer did not enter commit in coalesced mode")
 	}
-	if err := live.coalescer.completeCommit(pending); err != nil {
+	if err := live.coalescer.completeCommit(pending, "0-0"); err != nil {
 		t.Fatalf("completeCommit: %v", err)
 	}
 	key := newScopedID("", "", stored.ID)
@@ -166,9 +167,7 @@ func TestCoalescedTaskSnapshotKeepsReplayCursor(t *testing.T) {
 		t.Fatalf("initial frame = %+v, want Task", initial.Result)
 	}
 
-	for i := 0; i < 5; i++ {
-		_ = recvEvent(t, stream)
-	}
+	waitForArtifacts(t, stream, 5)
 
 	storedBytes, err := manager.client.Get(ctx, taskKey("", "", task.ID)).Bytes()
 	if err != nil {
@@ -211,6 +210,7 @@ func TestCoalescedTaskSnapshotKeepsReplayCursor(t *testing.T) {
 	}
 
 	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
 	resub, err := manager.OnResubscribe(subCtx, protocol.TaskIDParams{ID: task.ID})
 	if err != nil {
 		t.Fatalf("OnResubscribe: %v", err)
@@ -220,20 +220,14 @@ func TestCoalescedTaskSnapshotKeepsReplayCursor(t *testing.T) {
 	if resubSnapshot == nil || len(resubSnapshot.Artifacts) != 0 {
 		t.Fatalf("resubscribe first frame = %+v, want stored snapshot without artifacts", resubSnapshot)
 	}
-	resubArtifacts := 0
-	for resubArtifacts < 5 {
-		frame := recvEvent(t, resub)
-		if frame.GetArtifactUpdate() != nil {
-			resubArtifacts++
-		}
-	}
+	waitForArtifacts(t, resub, 5)
 	subCancel()
 
 	live, err := manager.OnGetTask(ctx, protocol.TaskQueryParams{ID: task.ID})
 	if err != nil {
 		t.Fatalf("OnGetTask while live: %v", err)
 	}
-	if len(live.Artifacts) == 0 || len(live.Artifacts[0].Parts) == 0 {
+	if len(live.Artifacts) != 1 || len(live.Artifacts[0].Parts) != 5 {
 		t.Fatalf("live task missing buffered artifact parts: %+v", live.Artifacts)
 	}
 
@@ -250,7 +244,7 @@ func TestCoalescedTaskSnapshotKeepsReplayCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OnGetTask: %v", err)
 	}
-	if len(final.Artifacts) == 0 || len(final.Artifacts[0].Parts) == 0 {
+	if len(final.Artifacts) != 1 || len(final.Artifacts[0].Parts) != 5 {
 		t.Fatalf("final task missing artifact parts: %+v", final.Artifacts)
 	}
 	finalCursor, err := manager.client.Get(ctx, snapshotCursorKey("", "", task.ID)).Result()
@@ -266,6 +260,16 @@ func TestCoalescedTaskSnapshotKeepsReplayCursor(t *testing.T) {
 	}
 }
 
+func waitForArtifacts(t *testing.T, stream <-chan protocol.StreamResponse, count int) {
+	t.Helper()
+	for count > 0 {
+		frame := recvEvent(t, stream)
+		if frame.GetArtifactUpdate() != nil {
+			count--
+		}
+	}
+}
+
 func streamingArtifactProcessor(chunks int, release <-chan struct{}) taskmanager.MessageProcessor {
 	return executorFunc(func(ctx context.Context, ec *taskmanager.ExecContext) (<-chan protocol.StreamEvent, error) {
 		out := make(chan protocol.StreamEvent, chunks+2)
@@ -273,7 +277,7 @@ func streamingArtifactProcessor(chunks int, release <-chan struct{}) taskmanager
 			defer close(out)
 			out <- statusEvent(protocol.TaskStateWorking, nil)
 			for i := 0; i < chunks; i++ {
-				text := strings.Repeat("x", 128)
+				text := strings.Repeat("x", 256)
 				appendFlag := i > 0
 				out <- &protocol.TaskArtifactUpdateEvent{
 					TaskID:    ec.TaskID,
@@ -286,7 +290,11 @@ func streamingArtifactProcessor(chunks int, release <-chan struct{}) taskmanager
 				}
 			}
 			if release != nil {
-				<-release
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return
+				}
 			}
 			out <- statusEvent(protocol.TaskStateCompleted, nil)
 		}()
